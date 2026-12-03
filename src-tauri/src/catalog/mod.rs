@@ -85,7 +85,7 @@ pub fn parse(text: &str) -> Result<Catalog, String> {
 
     let errors: Vec<String> = validator()
         .iter_errors(&value)
-        .map(|e| format!("{} {e}", e.instance_path))
+        .map(|e| format!("{} {e}", e.instance_path()))
         .collect();
     if !errors.is_empty() {
         let shown: Vec<&str> = errors
