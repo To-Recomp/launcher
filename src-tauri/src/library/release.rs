@@ -24,6 +24,7 @@ struct ApiRelease {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    published_at: Option<String>,
     #[serde(default)]
     assets: Vec<ApiAsset>,
 }
@@ -117,6 +118,13 @@ fn list_url(api: &str, repository: &str) -> String {
     format!("{api}/repos/{repository}/releases?per_page={LIST_SIZE}")
 }
 
+/// GitHub's listing is not in publication order: `v0.1.0-rc.9` comes before `v0.1.0-rc.10`, which was published
+/// later. The newest release is found by publication date (RFC 3339 UTC text, which orders as text); a release
+/// without one counts as the oldest and the listing's own order is kept between equals.
+fn newest_first<T>(items: &mut [T], published: impl Fn(&T) -> Option<&str>) {
+    items.sort_by_key(|r| std::cmp::Reverse(published(r).unwrap_or_default().to_string()));
+}
+
 /// The newest release of `repository` (`owner/name`) with an asset for `os`: the newest published
 /// release that isn't a pre-release, as GitHub's "latest"; a repository that only has pre-releases
 /// has no "latest" one, and its newest release is taken then. `fresh` asks GitHub even within the
@@ -130,7 +138,8 @@ pub fn latest_release(
 ) -> Result<Release, String> {
     let all: Vec<ApiRelease> = get_json(cache, &list_url(api, repository), fresh)?
         .ok_or_else(|| format!("{repository} doesn't exist or has no releases."))?;
-    let published: Vec<&ApiRelease> = all.iter().filter(|r| !r.draft).collect();
+    let mut published: Vec<&ApiRelease> = all.iter().filter(|r| !r.draft).collect();
+    newest_first(&mut published, |r| r.published_at.as_deref());
     let release = published
         .iter()
         .find(|r| !r.prerelease)
@@ -189,9 +198,10 @@ pub fn recent_releases(
     fresh: bool,
 ) -> Result<Vec<ReleaseNote>, String> {
     let all: Vec<ApiNote> = get_json(cache, &list_url(api, repository), fresh)?.unwrap_or_default();
-    Ok(all
+    let mut published: Vec<ApiNote> = all.into_iter().filter(|r| !r.draft).collect();
+    newest_first(&mut published, |r| r.published_at.as_deref());
+    Ok(published
         .into_iter()
-        .filter(|r| !r.draft)
         .take(count)
         .map(|r| ReleaseNote {
             tag: r.tag_name,
