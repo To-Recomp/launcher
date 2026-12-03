@@ -415,6 +415,34 @@ fn a_repository_with_only_pre_releases_installs_its_newest() {
 }
 
 #[test]
+fn the_newest_release_is_found_by_publication_date_not_by_the_listings_order() {
+    // GitHub lists v0.1.0-rc.9 before v0.1.0-rc.10, which was published hours later.
+    let s = setup();
+    let archive = good_release(&manifest(""));
+    s.fake.publish_ok("v0.1.0-rc.10", &archive);
+    let asset = |tag: &str| {
+        let name = format!("fake-{tag}-{}-x86_64.zip", std::env::consts::OS);
+        serde_json::json!({ "name": name, "size": 1, "browser_download_url": format!("{}/download/{name}", s.fake.url), "digest": format!("sha256:{}", sha(&archive)) })
+    };
+    let list = serde_json::json!([
+        { "tag_name": "v0.1.0-rc.9", "prerelease": true, "published_at": "2026-12-02T09:26:23Z", "assets": [asset("v0.1.0-rc.9")] },
+        { "tag_name": "v0.1.0-rc.10", "prerelease": true, "published_at": "2026-12-02T22:24:21Z", "assets": [asset("v0.1.0-rc.10")] },
+        { "tag_name": "v0.1.0-rc.8", "prerelease": true, "published_at": "2026-12-01T19:36:56Z", "assets": [asset("v0.1.0-rc.8")] },
+    ]);
+    s.fake.route(
+        &format!("/repos/{REPO}/releases?per_page=20"),
+        200,
+        list.to_string().into_bytes(),
+    );
+    assert_eq!(do_install(&s).unwrap().tag, "v0.1.0-rc.10");
+    // the home page's notes are newest first by the same rule
+    let off = github_cache::Cache::disabled();
+    let notes = release::recent_releases(&s.fake.url, REPO, 3, &off, false).unwrap();
+    let tags: Vec<&str> = notes.iter().map(|n| n.tag.as_str()).collect();
+    assert_eq!(tags, ["v0.1.0-rc.10", "v0.1.0-rc.9", "v0.1.0-rc.8"]);
+}
+
+#[test]
 fn an_unknown_repository_says_so() {
     let s = setup();
     assert!(do_install(&s)
