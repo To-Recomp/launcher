@@ -107,18 +107,30 @@
   let follow = $state(false);
   let logElement = $state<HTMLPreElement>();
   let pinned = true;
+  /** Which log the box shows; each log button toggles its own. */
+  let shown = $state<"prepare" | "game">("prepare");
+  const isShown = (kind: "prepare" | "game") => library.log !== null && shown === kind;
   function closeLog() {
     follow = false; // a followed log stops being re-read
     library.log = null;
   }
+  function toggleLog(kind: "prepare" | "game") {
+    if (isShown(kind)) return closeLog();
+    shown = kind;
+    if (platform) void library.showLog(game, platform, kind);
+  }
   function toggleLiveLog() {
     if (follow) closeLog();
-    else follow = true;
+    else {
+      shown = "prepare";
+      follow = true;
+    }
   }
   $effect(() => {
     // The job ended while the log was followed: read the last lines once more and keep them.
     if (!busy && follow) {
       follow = false;
+      shown = "prepare";
       if (platform) void library.showLog(game, platform, "prepare");
     }
   });
@@ -403,9 +415,9 @@
         <button aria-pressed={follow} onclick={toggleLiveLog}>{follow ? t("game.home.hideLiveLog") : t("game.home.liveLog")}</button>
       {/if}
       {#if installation && platform && !busy}
-        <button onclick={() => library.showLog(game, platform, "prepare")}>{t("game.home.prepareLog")}</button>
+        <button aria-pressed={isShown("prepare")} onclick={() => toggleLog("prepare")}>{t("game.home.prepareLog")}</button>
         {#if instanceState === "ready"}
-          <button onclick={() => library.showLog(game, platform, "game")}>{t("game.home.gameLog")}</button>
+          <button aria-pressed={isShown("game")} onclick={() => toggleLog("game")}>{t("game.home.gameLog")}</button>
         {/if}
       {/if}
     </div>
@@ -414,9 +426,6 @@
   {#if library.log !== null}
     <div class="log-box">
       <pre class="log" aria-label={t("game.home.log")} bind:this={logElement}>{library.log}</pre>
-      <button class="log-close" aria-label={t("game.home.closeLog")} title={t("game.home.closeLog")} onclick={closeLog}>
-        <Icon name="close" size={14} />
-      </button>
     </div>
   {/if}
 
@@ -617,22 +626,7 @@
   .tasks .bar { grid-column: 2 / 4; height: 6px; margin-top: var(--space-2); }
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes slide { from { margin-left: 0; } to { margin-left: 70%; } }
-  .log-box { position: relative; margin-top: var(--space-3); }
-  .log-close {
-    position: absolute;
-    top: var(--space-2);
-    right: var(--space-2); /* as far from the right edge as from the top; the 6px scrollbar stays clear of it */
-    display: grid;
-    place-items: center;
-    width: 26px;
-    height: 26px;
-    padding: 0;
-    border: 1px solid var(--color-border-strong);
-    border-radius: var(--radius-sm);
-    background: var(--color-surface-alt);
-    color: var(--color-text-muted);
-  }
-  .log-close:hover { color: var(--color-text); border-color: var(--color-accent); }
+  .log-box { margin-top: var(--space-3); }
   .log {
     max-height: 260px;
     margin: 0;
