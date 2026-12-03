@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/To-Recomp/launcher/compare/v0.2.0...v0.3.0) (2026-12-03)
+
+
+### Features
+
+* **library:** the log buttons toggle their log and the close cross is gone ([#97](https://github.com/To-Recomp/launcher/issues/97)) ([ad099f0](https://github.com/To-Recomp/launcher/commit/ad099f04358374e4327b5911f2f36c18d26cf5bc))
+
+
+### Bug Fixes
+
+* **library:** the newest release is found by publication date, not by GitHub's listing order ([#95](https://github.com/To-Recomp/launcher/issues/95)) ([b56b832](https://github.com/To-Recomp/launcher/commit/b56b832fe59d8093eefae1caa4f87d13d51ebd6c))
+
 ## [0.2.0](https://github.com/To-Recomp/launcher/compare/v0.1.1...v0.2.0) (2026-11-27)
 
 
