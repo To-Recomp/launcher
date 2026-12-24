@@ -50,6 +50,11 @@
   it can't be done while the instance is being prepared or played.
 - **Play**: `start` with the manifest's arguments, then the player's `args` settings; the output
   goes to `game.log`.
+- **Environment of the programs**: the launcher's own, with the AppImage bundle taken out (every
+  `PATH`, `LD_LIBRARY_PATH`, `PYTHONPATH`, `XDG_DATA_DIRS`, ... entry under `$APPDIR` is dropped, and
+  a variable that only pointed into the bundle, such as `PYTHONHOME`, is unset): the bundle's
+  libraries and Python are the launcher's, not the game's. Without this a release whose `prepare`
+  runs the system's `python3` fails inside the AppImage.
 - **Play menu** (the chevron on the main button, once the game is installed): **Game settings** (also
   before the game is prepared, to choose its files) and **Delete the build**.
 - **Delete the build**: its item in the Play menu (a prepared instance, nothing running)
