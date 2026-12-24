@@ -2,7 +2,7 @@
 
 to-recomp/launcher
 
-To Recomp Launcher: one place to install, prepare, configure and launch the recompilations of the main Tales of games. Tauri (Rust) with a Svelte 5 + TypeScript frontend. Each recomp stays usable standalone, and releases also work with RecompLauncher through a `recomplauncher.json` manifest.
+To Recomp Launcher: one place to install, prepare, configure and launch the recompilations of the main Tales of games. A native Rust application with a [GPUI](https://www.gpui.rs) interface. Each recomp stays usable standalone, and releases also work with RecompLauncher through a `recomplauncher.json` manifest.
 
 Status: M0, scaffold (static layout, no backend features yet). UI references are in `design/`.
 
@@ -14,14 +14,12 @@ License: GPL v3 (`LICENSE`). Contributions: `CONTRIBUTING.md`.
 
 ## Development
 
-Requirements: Node 26, Rust stable, and the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/) (on Fedora: `webkit2gtk4.1-devel gtk3-devel librsvg2-devel libsoup3-devel`).
+Requirements: the Rust toolchain of `rust-toolchain.toml` (rustup installs it on first use) and, on Linux, the development files of fontconfig, Wayland, xkbcommon, xcb and D-Bus (Debian/Ubuntu: `pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libdbus-1-dev`; Fedora: `pkgconf-pkg-config fontconfig-devel wayland-devel libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel dbus-devel`). To run it, a Vulkan loader and a GPU driver (`libvulkan1` / `vulkan-loader`). On Windows: the MSVC build tools and the Windows SDK. Node 26 is only needed for the tests of `scripts/`.
 
 ```
-npm install
-npm run tauri dev     # app window with hot reload
-npm run verify        # type check + tests with coverage gate + build (what CI runs)
-npm test              # frontend tests only
-cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo run                      # the app
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test   # what CI runs
+node --test scripts/           # the release scripts' tests
 ```
 
 ![Home screen](docs/screenshots/home.png)

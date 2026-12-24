@@ -23,7 +23,7 @@ on:
       - scripts/**
       - packaging/**
       - .copr/**
-      - src-tauri/tauri.conf.json
+      - assets/app-icons/**
 
 permissions:
   contents: read
@@ -42,9 +42,9 @@ jobs:
           - { os: windows-latest, platform: windows }
     runs-on: ${{ matrix.os }}
     env:
+      # Only to know whether the build is signed; the signing itself is in `publish`.
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+      UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}   # built into the launcher
       APPIMAGE_EXTRACT_AND_RUN: "1"
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -56,28 +56,28 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: bash
         run: |
-          version=$(jq -r .version src-tauri/tauri.conf.json)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           if [ "$TAG" != "v$version" ]; then
-            echo "::error::Tag $TAG doesn't match version $version in src-tauri/tauri.conf.json"
+            echo "::error::Tag $TAG doesn't match version $version in Cargo.toml"
             exit 1
           fi
 
-      - name: Install Tauri system dependencies
+      - name: Install build dependencies
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev patchelf file xdg-utils
+          sudo apt-get install -y pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb1-dev libdbus-1-dev patchelf file
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install NSIS
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis --no-progress -y }
+          "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - run: rustup toolchain install   # the one of rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: npm ci
 
       - name: Decide whether the build is signed for the updater
         id: signing
@@ -90,56 +90,41 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build (signed, with self-update)
+      - name: Build (with self-update)
         if: steps.signing.outputs.signed == 'true'
-        shell: bash
-        run: |
-          config=$(jq -nc --arg pubkey "$UPDATER_PUBKEY" --arg repo "$GITHUB_REPOSITORY" '{
-            bundle: { createUpdaterArtifacts: true },
-            plugins: { updater: {
-              pubkey: $pubkey,
-              endpoints: ["https://github.com/\($repo)/releases/latest/download/latest.json"],
-              windows: { installMode: "passive" }
-            } }
-          }')
-          bundles=$([ "${{ matrix.platform }}" = linux ] && echo appimage || echo nsis)
-          npm run tauri build -- --features updater --bundles "$bundles" --config "$config"
+        run: cargo build --release --locked --features updater
 
-      - name: Build (unsigned, no self-update)
+      - name: Build (no self-update)
         if: steps.signing.outputs.signed != 'true'
-        shell: bash
-        run: |
-          bundles=$([ "${{ matrix.platform }}" = linux ] && echo appimage || echo nsis)
-          npm run tauri build -- --bundles "$bundles"
+        run: cargo build --release --locked
 
       - name: Stage the release assets
         shell: bash
         run: |
-          version=$(jq -r .version src-tauri/tauri.conf.json)
-          bundle=src-tauri/target/release/bundle
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           out=release-assets
           mkdir -p "$out"
           if [ "${{ matrix.platform }}" = linux ]; then
             arch=linux-x86_64
-            cp "$bundle"/appimage/*.AppImage "$out/To-Recomp-Launcher_${version}_${arch}.AppImage"
-            for sig in "$bundle"/appimage/*.AppImage.sig; do
-              if [ -f "$sig" ]; then cp "$sig" "$out/To-Recomp-Launcher_${version}_${arch}.AppImage.sig"; fi
-            done
+            packaging/linux/build-appimage.sh target/release/to-recomp-launcher \
+              "$out/To-Recomp-Launcher_${version}_${arch}.AppImage"
             dir="to-recomp-launcher-${version}-${arch}"
             mkdir "$dir"
-            cp src-tauri/target/release/to-recomp-launcher LICENSE README.md "$dir/"
+            cp target/release/to-recomp-launcher LICENSE README.md "$dir/"
             cp packaging/linux/org.torecomp.launcher.desktop "$dir/"
-            cp src-tauri/icons/icon.png "$dir/org.torecomp.launcher.png"
+            cp assets/app-icons/icon.png "$dir/org.torecomp.launcher.png"
             tar czf "$out/To-Recomp-Launcher_${version}_${arch}.tar.gz" "$dir"
           else
             arch=windows-x86_64
-            cp "$bundle"/nsis/*-setup.exe "$out/To-Recomp-Launcher_${version}_${arch}-setup.exe"
-            for sig in "$bundle"/nsis/*-setup.exe.sig; do
-              if [ -f "$sig" ]; then cp "$sig" "$out/To-Recomp-Launcher_${version}_${arch}-setup.exe.sig"; fi
-            done
+            # `0.4.0-rc.1` -> `0.4.0.0`: the version resource has four numbers.
+            makensis -V2 -DVERSION="$version" -DVERSION_QUAD="${version%%-*}.0" \
+              -DEXE="$(cygpath -w "$PWD/target/release/to-recomp-launcher.exe")" \
+              -DICON="$(cygpath -w "$PWD/assets/app-icons/icon.ico")" \
+              -DOUTFILE="$(cygpath -w "$PWD/$out/To-Recomp-Launcher_${version}_${arch}-setup.exe")" \
+              "$(cygpath -w "$PWD/packaging/windows/installer.nsi")"
             dir="To-Recomp-Launcher-${version}-${arch}-portable"
             mkdir "$dir"
-            cp src-tauri/target/release/to-recomp-launcher.exe LICENSE README.md "$dir/"
+            cp target/release/to-recomp-launcher.exe LICENSE README.md "$dir/"
             powershell -NoProfile -Command "Compress-Archive -Path '$dir' -DestinationPath '$out/To-Recomp-Launcher_${version}_${arch}-portable.zip'"
           fi
           ls -l "$out"
@@ -158,6 +143,9 @@ jobs:
       contents: write
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -171,6 +159,10 @@ jobs:
           pattern: assets-*
           merge-multiple: true
           path: release-assets
+
+      - name: Sign the updater assets
+        if: env.TAURI_SIGNING_PRIVATE_KEY != '' && env.UPDATER_PUBKEY != ''
+        run: node scripts/sign-update.mjs release-assets/*.AppImage release-assets/*-setup.exe
 
       - name: latest.json for the updater
         run: |

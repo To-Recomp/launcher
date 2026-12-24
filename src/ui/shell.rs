@@ -1,0 +1,874 @@
+//! The window: sidebar, title bar, page, footer, and what floats over them.
+
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    div, img, px, relative, AnyElement, Context, FontWeight, ImageSource, KeyDownEvent,
+    MouseButton, MouseDownEvent, Role, SharedString, Window, WindowControlArea,
+};
+
+use crate::i18n::{t, tf};
+
+use super::app::{Launcher, UpdateState, View, LAUNCHER_VERSION};
+use super::assets;
+use super::model::{Game, GameState};
+use super::theme::{alpha, color, gradient, mix, Theme};
+use super::widgets::{button, icon, outline, pill};
+use super::{FocusNext, FocusPrevious};
+
+const TITLE_BAR: f32 = 48.;
+
+impl Render for Launcher {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_missing(cx);
+        let palette = match self.view {
+            View::Launcher => None,
+            View::Game | View::Settings => self
+                .game()
+                .map(|g| g.name.clone())
+                .and_then(|name| self.images.info(&name))
+                .and_then(|info| info.palette),
+        };
+        let theme = Theme::new(palette);
+
+        let page = match self.view {
+            View::Launcher => self.launcher_settings_page(&theme, window, cx),
+            View::Game | View::Settings => match self.current() {
+                None => div()
+                    .p(px(32.))
+                    .text_color(theme.muted)
+                    .child(t("shell.app.pickGame"))
+                    .into_any_element(),
+                Some((game, platform)) if self.view == View::Game => {
+                    self.home_page(&theme, &game, platform.as_ref(), window, cx)
+                }
+                Some((game, platform)) => {
+                    self.game_settings_page(&theme, &game, platform.as_ref(), window, cx)
+                }
+            },
+        };
+
+        let glow = theme.glow.map(|color| self.images.glow(color));
+        let main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .relative()
+            // Page background: three colors, which takes two two-color gradients.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(relative(0.6))
+                    .bg(gradient(180., theme.page_top, theme.page_mid)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(relative(0.6))
+                    .left_0()
+                    .w_full()
+                    .h(relative(0.4))
+                    .bg(gradient(180., theme.page_mid, theme.bg)),
+            )
+            .when_some(glow, |d, glow| {
+                d.child(
+                    img(ImageSource::Render(glow))
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(px(720.))
+                        .h(px(420.)),
+                )
+            })
+            .child(self.title_bar(&theme, cx))
+            .children(self.crash_banner(&theme, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("page")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.main_scroll)
+                            .child(page),
+                    )
+                    .vertical_scrollbar(&self.main_scroll),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .px(px(32.))
+                    .py(px(16.))
+                    .text_size(px(11.))
+                    .text_color(theme.muted)
+                    .child(t("shell.nonAffiliation")),
+            );
+
+        let sidebar = self.sidebar(&theme, window, cx);
+        div()
+            .id("app")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" && this.open.is_some() {
+                    this.open = None;
+                    cx.notify();
+                }
+            }))
+            .flex()
+            .size_full()
+            .relative()
+            .font_family(assets::SANS)
+            .text_size(px(14.))
+            // What a browser calls `normal` for Inter.
+            .line_height(relative(1.21))
+            .text_color(theme.text)
+            .bg(theme.bg)
+            .child(sidebar)
+            .child(main)
+            .children(self.confirm_dialog(&theme, cx))
+            .children(self.diagnostic_dialog(&theme, cx))
+    }
+}
+
+impl Launcher {
+    fn title_bar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let control = |id: &'static str,
+                       area: WindowControlArea,
+                       label: &'static str,
+                       glyph: &'static str,
+                       size: f32,
+                       hover: gpui_kit::Hsla,
+                       run: fn(&mut Window, &mut gpui_kit::App)| {
+            button(theme, id, label, false, run)
+                // Windows' own hit test (snap layouts); the button keeps the click.
+                .window_control_area(area)
+                .occlude()
+                .w(px(36.))
+                .h(px(32.))
+                .rounded(px(8.))
+                .hover(move |s| s.bg(hover))
+                // Pressing a button doesn't drag the window.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(icon(glyph, size, theme.muted))
+        };
+        let accent = alpha(theme.accent, 0.16);
+        let entity = cx.entity();
+        div()
+            .id("title-bar")
+            .relative()
+            .flex()
+            .flex_none()
+            .justify_end()
+            .items_center()
+            .h(px(TITLE_BAR))
+            .pr(px(12.))
+            .gap(px(4.))
+            // Windows drags and maximizes the bar itself; elsewhere the launcher asks for it.
+            .window_control_area(WindowControlArea::Drag)
+            .when(!cfg!(windows), |d| {
+                d.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+                    if e.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+            })
+            .child(control(
+                "minimize",
+                WindowControlArea::Min,
+                t("shell.titleBar.minimize"),
+                "minus",
+                16.,
+                accent,
+                |window, _| window.minimize_window(),
+            ))
+            .child(control(
+                "maximize",
+                WindowControlArea::Max,
+                t("shell.titleBar.maximize"),
+                "square",
+                14.,
+                accent,
+                |window, _| window.zoom_window(),
+            ))
+            .child(
+                button(
+                    theme,
+                    "close",
+                    t("shell.titleBar.close"),
+                    false,
+                    move |window, cx| {
+                        // With the notification area icon on, closing only takes the window away.
+                        if entity.read(cx).tray.is_some() {
+                            window.remove_window();
+                        } else {
+                            cx.quit();
+                        }
+                    },
+                )
+                .window_control_area(WindowControlArea::Close)
+                .occlude()
+                .w(px(36.))
+                .h(px(32.))
+                .rounded(px(8.))
+                .hover(|s| s.bg(color(0xc8302c)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(icon("x", 16., theme.muted)),
+            )
+            .into_any_element()
+    }
+
+    fn crash_banner(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let crash = self.store.crash.as_ref()?;
+        let note = self
+            .actions
+            .get("crash")
+            .and_then(|a| a.result.clone())
+            .map(|(text, _)| format!(" {text}"))
+            .unwrap_or_default();
+        let text = crash.text.clone();
+        let view = cx.listener(|this, _: &(), _, cx| {
+            this.view_crash();
+            cx.notify();
+        });
+        let copy = cx.listener(move |this, _: &(), _, cx| {
+            this.copy(text.clone(), cx);
+            this.done("crash", Ok(Some(t("game.crash.copied").to_string())));
+            cx.notify();
+        });
+        let dismiss = cx.listener(|this, _: &(), _, cx| {
+            this.dismiss_crash();
+            cx.notify();
+        });
+        Some(
+            div()
+                .id("crash")
+                .role(Role::Alert)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .mx(px(32.))
+                .mt(px(12.))
+                .px(px(16.))
+                .py(px(12.))
+                .border_1()
+                .border_color(alpha(color(0xc8302c), 0.6))
+                .rounded(px(12.))
+                .bg(alpha(color(0xc8302c), 0.15))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .child(t("game.crash.title")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.muted)
+                                .child(format!("{}{note}", t("game.crash.saved"))),
+                        ),
+                )
+                .child(outline(
+                    theme,
+                    "crash-view",
+                    t("game.crash.view"),
+                    move |w, cx| view(&(), w, cx),
+                ))
+                .child(outline(
+                    theme,
+                    "crash-copy",
+                    t("game.crash.copy"),
+                    move |w, cx| copy(&(), w, cx),
+                ))
+                .child(
+                    button(
+                        theme,
+                        "crash-dismiss",
+                        t("game.crash.dismiss"),
+                        false,
+                        move |w, cx| dismiss(&(), w, cx),
+                    )
+                    .px(px(8.))
+                    .text_size(px(18.))
+                    .text_color(theme.muted)
+                    .child("×"),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn sidebar_item(
+        &mut self,
+        theme: &Theme,
+        game: &Game,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Each item tints itself with its own game's colors, so hovering shows that game's, not
+        // the selected one's.
+        let accent = self
+            .images
+            .info(&game.name)
+            .and_then(|info| info.palette)
+            .map_or_else(|| Theme::new(None).accent, |p| Theme::new(Some(p)).accent);
+        let group = SharedString::from(format!("game-{}", game.id));
+        let select = {
+            let id = game.id.clone();
+            cx.listener(move |this, _: &(), _, cx| this.select(&id, cx))
+        };
+        let play = {
+            let id = game.id.clone();
+            cx.listener(move |this, _: &(), _, cx| {
+                this.quick_play(&id, cx);
+                cx.notify();
+            })
+        };
+        let ready = self.store.game_state(&game.id) == GameState::Ready;
+        let item = button(
+            theme,
+            SharedString::from(format!("item-{}", game.id)),
+            game.name.clone(),
+            false,
+            move |w, cx| select(&(), w, cx),
+        )
+        .aria_selected(selected)
+        .justify_start()
+        .flex_1()
+        .min_w_0()
+        .gap(px(12.))
+        .pl(px(16.))
+        .py(px(8.))
+        .rounded(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(44.))
+                .rounded(px(8.))
+                .bg(theme.surface_raised)
+                .text_size(px(20.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(game.initials()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(game.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted)
+                        .child(game.year.to_string()),
+                ),
+        );
+        div()
+            .id(group.clone())
+            .group(group.clone())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .pr(px(12.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .hover(move |s| s.bg(alpha(accent, 0.10)))
+            .when(selected, |d| {
+                d.bg(alpha(accent, 0.16)).border_color(alpha(accent, 0.30))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-1.))
+                    .top(px(14.))
+                    .bottom(px(14.))
+                    .w(px(3.))
+                    .rounded(px(2.))
+                    .when(selected, |d| d.bg(accent))
+                    .group_hover(group, move |s| s.bg(accent)),
+            )
+            .child(item)
+            // A separate button, so a click plays without opening the game's page first.
+            .when(ready, |d| {
+                let label = tf("shell.sidebar.quickPlay", &[("game", &game.name)]);
+                let hover = mix(theme.accent, theme.surface_alt, 0.18);
+                d.child(
+                    button(
+                        theme,
+                        SharedString::from(format!("play-{}", game.id)),
+                        label,
+                        false,
+                        move |w, cx| play(&(), w, cx),
+                    )
+                    .size(px(34.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(alpha(theme.accent, 0.4))
+                    .bg(theme.surface_alt)
+                    .hover(move |s| s.bg(hover))
+                    .child(icon("play", 18., theme.accent)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// As wide as its longest row (a game that can be played has a button beside its name),
+    /// within bounds.
+    fn sidebar_width(&self, window: &Window) -> f32 {
+        // Around a name: list padding, row border and padding, badge and gap.
+        const AROUND: f32 = 16. + 2. + 16. + 44. + 12. + 12.;
+        // The quick play button and its gap.
+        const PLAY: f32 = 34. + 8.;
+        let font = gpui_kit::Font {
+            weight: FontWeight::SEMIBOLD,
+            ..gpui_kit::font(assets::SANS)
+        };
+        self.catalog
+            .iter()
+            .map(|game| {
+                let run = gpui_kit::TextRun {
+                    len: game.name.len(),
+                    font: font.clone(),
+                    color: gpui_kit::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let name = window
+                    .text_system()
+                    .shape_line(game.name.clone().into(), px(14.), &[run], None)
+                    .width;
+                let ready = self.store.game_state(&game.id) == GameState::Ready;
+                AROUND + f32::from(name).ceil() + if ready { PLAY } else { 0. }
+            })
+            .fold(240., f32::max)
+            .min(360.)
+    }
+
+    fn sidebar(&mut self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let width = self.sidebar_width(window);
+        let catalog = self.catalog.clone();
+        let selected = (self.view != View::Launcher)
+            .then(|| self.game().map(|g| g.id.clone()))
+            .flatten();
+        let items: Vec<AnyElement> = catalog
+            .iter()
+            .map(|game| self.sidebar_item(theme, game, selected.as_ref() == Some(&game.id), cx))
+            .collect();
+
+        let note = self
+            .catalog_error
+            .clone()
+            .filter(|_| !self.loading)
+            .map(|error| {
+                let retry = cx.listener(|this, _: &(), _, cx| {
+                    this.load_catalog(cx);
+                    cx.notify();
+                });
+                let saved = if catalog.is_empty() {
+                    ""
+                } else {
+                    t("shell.sidebar.savedList")
+                };
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_size(px(11.))
+                    .text_color(theme.muted)
+                    .child(div().flex_1().min_w_0().child(format!("{saved}{error}")))
+                    .child(
+                        outline(theme, "retry", t("shell.sidebar.retry"), move |w, cx| {
+                            retry(&(), w, cx)
+                        })
+                        .px(px(8.))
+                        .py(px(2.))
+                        .text_size(px(11.))
+                        .text_color(theme.accent),
+                    )
+            });
+
+        let launcher_open = self.view == View::Launcher;
+        let gear = cx.listener(|this, _: &(), _, cx| {
+            let view = if this.view == View::Launcher {
+                View::Game
+            } else {
+                View::Launcher
+            };
+            this.show(view, cx);
+        });
+        let update = self.updates.available.then(|| {
+            let run = cx.listener(|this, _: &(), _, cx| {
+                this.install_launcher_update(None, cx);
+                cx.notify();
+            });
+            let label: SharedString = match (&self.updates.state, &self.updates.found) {
+                (UpdateState::Idle, Some(found)) => {
+                    tf("shell.update.to", &[("version", &found.version)]).into()
+                }
+                (UpdateState::Idle, None) => t("shell.update.idle").into(),
+                (UpdateState::Checking, _) => t("shell.update.checking").into(),
+                (UpdateState::Current, _) => t("shell.update.current").into(),
+                (UpdateState::Failed, _) => t("shell.update.failed").into(),
+            };
+            let failure = (self.updates.state == UpdateState::Failed)
+                .then(|| SharedString::from(self.updates.failure.clone()));
+            button(
+                theme,
+                "update-launcher",
+                label.clone(),
+                self.updates.state == UpdateState::Checking,
+                move |w, cx| run(&(), w, cx),
+            )
+            .when_some(failure, |d, failure| {
+                d.tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(failure.clone()).build(window, cx)
+                })
+            })
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.surface_alt)
+            .text_color(theme.accent)
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label)
+        });
+
+        let list = div()
+            .id("games")
+            .role(Role::Navigation)
+            .aria_label(t("shell.sidebar.games"))
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(px(4.))
+            .p(px(8.))
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
+            .when(catalog.is_empty(), |d| {
+                d.child(
+                    div()
+                        .m(px(16.))
+                        .text_color(theme.muted)
+                        .child(if self.loading {
+                            t("shell.sidebar.loading")
+                        } else {
+                            t("shell.sidebar.unavailable")
+                        }),
+                )
+            })
+            .children(items);
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h_full()
+            .w(px(width))
+            .bg(theme.bg)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .vertical_scrollbar(&self.sidebar_scroll),
+            )
+            .children(note)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .pl(px(16.))
+                    .pr(px(8.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted)
+                            .child(format!("v{LAUNCHER_VERSION}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .children(update)
+                            .child(
+                                button(
+                                    theme,
+                                    "launcher-settings",
+                                    t("shell.sidebar.launcherSettings"),
+                                    false,
+                                    move |w, cx| gear(&(), w, cx),
+                                )
+                                .aria_selected(launcher_open)
+                                .size(px(32.))
+                                .rounded(px(8.))
+                                .when(launcher_open, |d| d.bg(theme.surface_alt))
+                                .hover({
+                                    let bg = theme.surface_alt;
+                                    move |s| s.bg(bg)
+                                })
+                                .child(icon(
+                                    "settings",
+                                    16.,
+                                    if launcher_open {
+                                        theme.text
+                                    } else {
+                                        theme.muted
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// A box over the whole window that takes the clicks, with `card` in its middle.
+    fn modal(card: impl IntoElement) -> AnyElement {
+        div()
+            .id("backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui_kit::black().opacity(0.6))
+            .child(card)
+            .into_any_element()
+    }
+
+    fn dialog_card(theme: &Theme, title: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+        div()
+            .id("dialog")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(24.))
+            .border_1()
+            .border_color(theme.border_strong)
+            .rounded(px(16.))
+            .bg(theme.surface_raised)
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            )
+    }
+
+    fn confirm_dialog(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let game = self.confirm.as_ref()?.game.clone();
+        let delete = cx.listener(|this, _: &(), _, cx| {
+            this.delete_build(cx);
+            cx.notify();
+        });
+        let cancel = cx.listener(|this, _: &(), _, cx| {
+            this.confirm = None;
+            cx.notify();
+        });
+        let card = Self::dialog_card(theme, t("shell.library.deleteBuildTitle"))
+            .w(px(440.))
+            .child(
+                div()
+                    .text_color(theme.muted)
+                    .child(tf("shell.library.deleteBuildConfirm", &[("game", &game)])),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(pill(
+                        theme,
+                        "confirm-cancel",
+                        t("game.home.cancel"),
+                        false,
+                        false,
+                        move |w, cx| cancel(&(), w, cx),
+                    ))
+                    .child(
+                        pill(
+                            theme,
+                            "confirm-delete",
+                            t("game.home.deleteBuild"),
+                            false,
+                            false,
+                            move |w, cx| delete(&(), w, cx),
+                        )
+                        .bg(color(0xc8302c)),
+                    ),
+            );
+        Some(Self::modal(card))
+    }
+
+    fn diagnostic_dialog(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let diagnostic = self.store.diagnostic.as_ref()?;
+        let close = cx.listener(|this, _: &(), _, cx| {
+            this.store.diagnostic = None;
+            cx.notify();
+        });
+        let mut card = Self::dialog_card(theme, t("game.diagnostic.title"))
+            .w(px(720.))
+            .max_w(relative(0.92))
+            .max_h(relative(0.92));
+        let mut buttons = div().flex().flex_none().justify_end().gap(px(8.));
+        match &diagnostic.file {
+            Ok(file) => {
+                let text = file.text.clone();
+                let path = file.path.clone();
+                let repository = diagnostic.repository.clone();
+                let saved = tf(
+                    "game.diagnostic.saved",
+                    &[("file", &file.name), ("repository", &diagnostic.repository)],
+                );
+                card = card
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("game.diagnostic.warning")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted)
+                            .child(saved),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .min_h(px(120.))
+                            .h(px(360.))
+                            .flex_shrink(1.)
+                            .border_1()
+                            .border_color(theme.border)
+                            .rounded(px(12.))
+                            .bg(theme.sunken)
+                            .child(
+                                div()
+                                    .id("preview")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.preview_scroll)
+                                    .px(px(16.))
+                                    .py(px(12.))
+                                    .font_family(assets::MONO)
+                                    .text_size(px(11.))
+                                    .child(file.text.clone()),
+                            )
+                            .vertical_scrollbar(&self.preview_scroll),
+                    );
+                let copy = cx.listener(move |this, _: &(), _, cx| {
+                    this.copy(text.clone(), cx);
+                    if let Some(d) = &mut this.store.diagnostic {
+                        d.copied = true;
+                    }
+                    cx.notify();
+                });
+                let folder = cx.listener(move |this, _: &(), _, cx| {
+                    this.reveal(std::path::Path::new(&path), cx);
+                });
+                let issues = cx.listener(move |this, _: &(), _, cx| {
+                    this.open_link(&format!("https://github.com/{repository}/issues/new"), cx);
+                });
+                buttons = buttons
+                    .child(
+                        pill(
+                            theme,
+                            "diagnostic-copy",
+                            t("game.diagnostic.copy"),
+                            false,
+                            false,
+                            move |w, cx| copy(&(), w, cx),
+                        )
+                        .bg(color(0xc8302c)),
+                    )
+                    .child(pill(
+                        theme,
+                        "diagnostic-folder",
+                        t("game.diagnostic.openFolder"),
+                        false,
+                        false,
+                        move |w, cx| folder(&(), w, cx),
+                    ))
+                    .child(pill(
+                        theme,
+                        "diagnostic-issues",
+                        t("game.diagnostic.openIssues"),
+                        false,
+                        false,
+                        move |w, cx| issues(&(), w, cx),
+                    ));
+            }
+            Err(error) => card = card.child(error.clone()),
+        }
+        if diagnostic.copied {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.muted)
+                    .child(t("game.diagnostic.copied")),
+            );
+        }
+        buttons = buttons.child(pill(
+            theme,
+            "diagnostic-close",
+            t("game.diagnostic.close"),
+            false,
+            false,
+            move |w, cx| close(&(), w, cx),
+        ));
+        Some(Self::modal(card.child(buttons)))
+    }
+}

@@ -34,8 +34,6 @@ build/
 out/
 dist/
 target/
-node_modules/
-.vite/
 
 # Local files
 .env
@@ -45,7 +43,4 @@ node_modules/
 # Figma captures contain third-party artwork
 design/*.png
 
-# Tauri generated schemas
-src-tauri/gen/
-coverage/
 rpmbuild-out/

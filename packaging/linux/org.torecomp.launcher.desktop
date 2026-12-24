@@ -6,3 +6,4 @@ Exec=to-recomp-launcher
 Icon=org.torecomp.launcher
 Categories=Game;
 Terminal=false
+StartupWMClass=org.torecomp.launcher

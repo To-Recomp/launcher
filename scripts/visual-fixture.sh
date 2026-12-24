@@ -6,11 +6,12 @@
 #
 #   scripts/visual-fixture.sh <dir> <fake_game binary>
 #
-# Prints the environment that makes the launcher use it. Example (X11 or XWayland):
+# Prints the environment that makes the launcher use it. Example (X11 or XWayland), after
+# `cargo build --release --example fake_game` and `cargo build --release`:
 #
-#   eval "$(scripts/visual-fixture.sh /var/tmp/launcher-visual target/debug/examples/fake_game)"
+#   eval "$(scripts/visual-fixture.sh /var/tmp/launcher-visual target/release/examples/fake_game)"
 #   (cd "$FIXTURE_CATALOG_DIR" && python3 -m http.server 8765 --bind 127.0.0.1) &
-#   GDK_BACKEND=x11 to-recomp-launcher &
+#   env -u WAYLAND_DISPLAY target/release/to-recomp-launcher &   # without WAYLAND_DISPLAY, GPUI opens an X11 window
 #
 # The instance starts as "needs rebuild" (its files were chosen again), so the Home page offers
 # "Prepare again": click it and the release and warnings appear under the action status.

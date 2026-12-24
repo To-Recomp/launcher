@@ -7,10 +7,10 @@ Pushing a tag `vX.Y.Z` (or `vX.Y.Z-rc.1`, published as a pre-release) runs
 
 | Asset | For |
 | --- | --- |
-| `To-Recomp-Launcher_<v>_windows-x86_64-portable.zip` | Windows, unzip and run (unsigned; needs the WebView2 runtime, present on Windows 11) |
-| `To-Recomp-Launcher_<v>_windows-x86_64-setup.exe` | Windows installer, per user; installs that can update themselves |
-| `To-Recomp-Launcher_<v>_linux-x86_64.AppImage` | Linux, self-updating |
-| `To-Recomp-Launcher_<v>_linux-x86_64.tar.gz` | Linux binary, `.desktop` file and icon; needs `webkit2gtk4.1`, `gtk3`, `libsoup3` |
+| `To-Recomp-Launcher_<v>_windows-x86_64-portable.zip` | Windows, unzip and run (unsigned) |
+| `To-Recomp-Launcher_<v>_windows-x86_64-setup.exe` | Windows installer, per user (`packaging/windows/installer.nsi`); installs that can update themselves |
+| `To-Recomp-Launcher_<v>_linux-x86_64.AppImage` | Linux, self-updating (`packaging/linux/build-appimage.sh`: linuxdeploy and appimagetool, without the Vulkan loader) |
+| `To-Recomp-Launcher_<v>_linux-x86_64.tar.gz` | Linux binary, `.desktop` file and icon; needs the Vulkan loader and a GPU driver, fontconfig, and the Wayland client and D-Bus libraries |
 | `SHA256SUMS` | checksums of every asset above |
 | `latest.json` | what the in-app updater reads (only when the build is signed) |
 
@@ -27,6 +27,14 @@ checksums are the way to verify a download: `sha256sum -c SHA256SUMS --ignore-mi
 Fedora users install from COPR (below). The in-app "Update launcher" button appears only where
 the updater can replace the running program: the AppImage and the Windows installer. Portable
 ZIP, tarball and RPM installs are updated by downloading or with `dnf`.
+
+The updater keeps the format of the Tauri releases (v0.3.0 and earlier), so an installed launcher
+of those updates to this one: `latest.json` (written by `scripts/make-latest-json.mjs`) names the
+AppImage and the installer, each with a minisign signature. The Windows installer
+(`packaging/windows/installer.nsi`, built with NSIS) takes the `/P /R /UPDATE` arguments the
+launchers pass and replaces such an installation in place: same folder
+(`%LOCALAPPDATA%\To Recomp Launcher`), `uninstall.exe`, Add/Remove Programs entry and shortcuts. Its
+`uninstall.exe` is also how the program knows it can update itself. Keep those names unchanged.
 
 A pull request that touches the packaging runs the same builds without publishing, and the
 Linux/Windows artifacts can be downloaded from the run.
@@ -46,8 +54,7 @@ request titled `chore(main): release X.Y.Z` open:
 | `feat!:` / `BREAKING CHANGE:` (below 1.0, `bump-minor-pre-major`) | 0.2.0 |
 | `docs:`, `chore:`, `ci:`, `test:`… only | no release PR |
 
-The pull request rewrites the version in `package.json`, `package-lock.json`,
-`src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and the
+The pull request rewrites the version in `Cargo.toml`, `Cargo.lock` and the
 `%global upstream_version` line of the RPM spec (between its `x-release-please` markers; the spec
 derives `Version` and `Release` from it: `0.2.0-rc.1` is packaged as Version `0.2.0`, Release
 `0.rc.1`), and adds the entries to `CHANGELOG.md`. The `%changelog` of the spec follows the
@@ -56,7 +63,7 @@ version by itself.
 **Releasing**: review that pull request, merge it (squash; add a `Signed-off-by` line to the commit
 message, the bot can't). Release-please then tags the merge commit `vX.Y.Z` (a draft release holds
 the tag) and calls `release.yml`, which builds, then fills and publishes the release. The workflow
-fails if the tag differs from the version in `tauri.conf.json`. Check the release page: a
+fails if the tag differs from the version in `Cargo.toml`. Check the release page: a
 pre-release never reaches users of the updater, which follows `releases/latest`. Until the pull
 request is merged, no tag exists and nothing is published.
 
@@ -71,13 +78,12 @@ body of a commit.
 **Limits**: the pull request is opened with the default `GITHUB_TOKEN`, so GitHub doesn't run `ci`
 or `dco` on it (the `dco` check wouldn't pass on the bot's commits anyway); the checks already ran
 on every change merged before it. The `rc` and `stable` configs differ only by `prerelease`
-(`scripts/release-please-config.test.ts` checks it). The Cargo.lock path uses `@.name.value`
-because release-please's TOML values are wrapped objects (checked against release-please 17.6.0,
-the version bundled in `release-please-action` v5).
+(`scripts/release-please-config.test.mjs` checks it). The `rust` release type edits `Cargo.toml`
+and `Cargo.lock` by itself; the spec is an extra file.
 
 Pushing a `vX.Y.Z` tag by hand still builds and publishes a release (the flow before
-release-please), but then versions are yours to keep in step: a Rust test fails if the files
-disagree.
+release-please), but then versions are yours to keep in step: `Cargo.toml`, `Cargo.lock` and the
+spec.
 
 ## Updater signing keys
 
@@ -85,8 +91,14 @@ The updater only installs updates signed with the private key whose public half 
 the launcher. One-time setup, done by the maintainer:
 
 ```
-npm run tauri signer generate -- -w ~/.tauri/to-recomp-launcher.key
+cargo install tauri-cli --locked
+cargo tauri signer generate -w ~/.tauri/to-recomp-launcher.key
 ```
+
+(Only the key's format matters: it is the minisign format of the Tauri releases, and the key those
+releases were signed with is the one to keep using, so that installed launchers accept the
+updates.) `scripts/sign-update.mjs` signs the AppImage and the Windows installer with it in the
+release workflow, in the format `tauri signer sign` wrote.
 
 Then, in the GitHub repository settings:
 
@@ -111,8 +123,7 @@ The package is built from the tagged source with `packaging/rpm/to-recomp-launch
 Maintainer setup (needs the maintainer's COPR account, see the `ready-for-human` follow-up):
 
 1. Create a COPR project `to-recomp-launcher` with the Fedora chroots to support.
-2. In its settings, enable **internet access during builds** (the build runs `npm ci` and
-   downloads crates).
+2. In its settings, enable **internet access during builds** (the build downloads crates).
 3. Add a package, source type **SCM**: clone URL `https://github.com/To-Recomp/launcher.git`,
    committish the tag, build method `make srpm` (it uses `.copr/Makefile`). Add a webhook for
    tags to build automatically on release.

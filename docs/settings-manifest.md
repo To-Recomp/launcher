@@ -35,7 +35,7 @@ a path or a list of `{path, if}`. Placeholders: `{install}`, `{data}`, `{home}`,
   **Back up** writes every file to one `.tar.gz` (each folder under `save<i>/`), **Restore** puts a
   backup's files back, replacing files of the same name and leaving the others. A backup with a
   path outside the listed folders, a link or anything but files is refused whole, before anything is
-  written. Commands: `list_saves`, `export_saves`, `import_saves`, `delete_save`.
+  written. The code is `src/settings/saves.rs`.
 
 ## Validation
 
@@ -47,7 +47,7 @@ its message above the settings.
 
 ## Wiring
 
-Commands (`src-tauri/src/settings`): `load_settings`, `set_setting`, `settings_launch_args`,
-each taking `{ installDir, dataDir? }`. The library (`docs/library.md`) supplies that location
+The engine is `src/settings`: it loads a manifest and its values, applies a change and builds the
+arguments of the `args` settings, all for an install and data folder. The library (`docs/library.md`) supplies that location
 for the selected game and platform (`instance_location`), and adds the `args` settings to the
 command line when it starts the game.

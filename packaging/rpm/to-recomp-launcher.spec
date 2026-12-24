@@ -1,11 +1,10 @@
-# Built from a tagged checkout; see packaging/rpm/README.md and docs/releasing.md.
-# The build needs network access (npm and crates.io): enable "internet access" on the COPR
-# project, or pass --enable-network to mock.
+# Built from a tagged checkout; see docs/releasing.md.
+# The build needs network access (crates.io): enable "internet access" on the COPR project, or
+# pass --enable-network to mock.
 
 %global debug_package %{nil}
 
-# release-please keeps the line between the markers equal to the app version (package.json,
-# tauri.conf.json, Cargo.toml). A pre-release 1.2.3-rc.1 is packaged as Version 1.2.3, Release
+# release-please keeps the line between the markers equal to the app version (Cargo.toml). A pre-release 1.2.3-rc.1 is packaged as Version 1.2.3, Release
 # 0.rc.1 (it sorts before 1.2.3-1).
 # x-release-please-start-version
 %global upstream_version 0.3.0
@@ -22,21 +21,26 @@ URL:            https://github.com/To-Recomp/launcher
 Source0:        launcher-%{version}.tar.gz
 
 BuildRequires:  gcc
-BuildRequires:  cargo
-BuildRequires:  rust
-BuildRequires:  nodejs
-BuildRequires:  npm
+BuildRequires:  cargo >= 1.100
+BuildRequires:  rust >= 1.100
 BuildRequires:  desktop-file-utils
-BuildRequires:  pkgconfig(webkit2gtk-4.1)
-BuildRequires:  pkgconfig(gtk+-3.0)
-BuildRequires:  pkgconfig(librsvg-2.0)
-BuildRequires:  pkgconfig(libsoup-3.0)
-BuildRequires:  pkgconfig(javascriptcoregtk-4.1)
+BuildRequires:  pkgconfig(fontconfig)
+BuildRequires:  pkgconfig(wayland-client)
+BuildRequires:  pkgconfig(xkbcommon)
+BuildRequires:  pkgconfig(xkbcommon-x11)
+BuildRequires:  pkgconfig(xcb)
+BuildRequires:  pkgconfig(dbus-1)
 
-Requires:       webkit2gtk4.1
-Requires:       gtk3
-Requires:       libayatana-appindicator-gtk3
+# The linked libraries (xkbcommon, xcb) are found by rpm itself. The program loads these at run
+# time, so rpm can't see them: the Vulkan loader (the interface is drawn on the GPU), fontconfig,
+# the Wayland client library and D-Bus (the file dialogs, the notification area icon, the secret
+# store).
+Requires:       vulkan-loader
+Requires:       fontconfig
+Requires:       libwayland-client
+Requires:       dbus-libs
 Requires:       hicolor-icon-theme
+Recommends:     mesa-vulkan-drivers
 
 %description
 To Recomp Launcher installs, prepares, configures and launches the static
@@ -50,18 +54,15 @@ publisher or developer.
 %autosetup -n launcher-%{version}
 
 %build
-npm ci
-npm run build
-# Same as `tauri build --no-bundle`: embed the built frontend instead of the dev server.
-cargo build --release --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+cargo build --release --locked
 
 %install
-install -Dm0755 src-tauri/target/release/to-recomp-launcher %{buildroot}%{_bindir}/to-recomp-launcher
+install -Dm0755 target/release/to-recomp-launcher %{buildroot}%{_bindir}/to-recomp-launcher
 install -Dm0644 packaging/linux/org.torecomp.launcher.desktop \
     %{buildroot}%{_datadir}/applications/org.torecomp.launcher.desktop
-install -Dm0644 src-tauri/icons/icon.png \
+install -Dm0644 assets/app-icons/icon.png \
     %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/org.torecomp.launcher.png
-install -Dm0644 src-tauri/icons/128x128.png \
+install -Dm0644 assets/app-icons/128x128.png \
     %{buildroot}%{_datadir}/icons/hicolor/128x128/apps/org.torecomp.launcher.png
 
 %check
