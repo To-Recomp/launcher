@@ -1,7 +1,7 @@
 name: Release
 
-# On a `v*` tag: build Windows and Linux artifacts, publish them with SHA-256 checksums and the
-# updater's latest.json. On a pull request touching the packaging: build only, publish nothing.
+# On a `v*` tag: run the tests of ci.yml, build Windows and Linux artifacts, publish them with SHA-256
+# checksums and the updater's latest.json.
 # Tags with a `-` (v0.2.0-rc.1) are published as pre-releases; the updater only follows
 # `releases/latest`, which never points at a pre-release.
 #
@@ -17,13 +17,6 @@ on:
         required: true
   push:
     tags: ["v*"]
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - scripts/**
-      - packaging/**
-      - .copr/**
-      - src-tauri/tauri.conf.json
 
 permissions:
   contents: read
@@ -33,7 +26,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tests:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: tests
     strategy:
       fail-fast: false
       matrix:
@@ -50,10 +47,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag }}   # empty on a tag push or a pull request: the event's own ref
+          ref: ${{ inputs.tag }}   # empty on a tag push: the event's own ref
 
       - name: Check the tag matches the app version
-        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           version=$(jq -r .version src-tauri/tauri.conf.json)
@@ -151,7 +147,6 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:
