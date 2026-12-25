@@ -4,7 +4,7 @@ to-recomp/launcher
 
 To Recomp Launcher: one place to install, prepare, configure and launch the recompilations of the main Tales of games. Tauri (Rust) with a Svelte 5 + TypeScript frontend. Each recomp stays usable standalone, and releases also work with RecompLauncher through a `recomplauncher.json` manifest.
 
-Status: M0, scaffold (static layout, no backend features yet). UI references are in `design/`.
+Status: v0.3.0 (alpha). It fetches the game catalog, installs a game from a GitHub release (SHA-256 checked, `recomplauncher.json` validated), keeps one instance per platform with its own data folder and log, runs the release's prepare step with progress and cancel, shows the game's settings from its manifest and starts it. UI references are in `design/`.
 
 Not affiliated with or endorsed by Bandai Namco Entertainment, Sony Interactive Entertainment, Nintendo or any game publisher or developer. This project contains no game files; you bring your own copy of the game.
 
