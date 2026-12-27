@@ -322,8 +322,47 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// How to give a program the environment the launcher itself was started with, before an AppImage's
+/// `AppRun` put the bundle in front: `(name, None)` removes a variable, `(name, Some(value))` sets
+/// it. Every entry of a variable that lives inside `appdir` goes (`PATH`, `LD_LIBRARY_PATH`,
+/// `PYTHONPATH`, `XDG_DATA_DIRS`, ...); a variable left with no entry is removed (`PYTHONHOME`,
+/// `GTK_PATH`, ...). Without it a game's `python3` finds the bundle's empty `PYTHONHOME` and the
+/// player's `prepare` says no Python is installed.
+fn outside_bundle(
+    vars: impl IntoIterator<Item = (String, String)>,
+    appdir: &str,
+) -> Vec<(String, Option<String>)> {
+    let appdir = appdir.trim_end_matches('/');
+    if appdir.is_empty() {
+        return Vec::new();
+    }
+    let mut changes = Vec::new();
+    for (name, value) in vars {
+        if !value.contains(appdir) {
+            continue;
+        }
+        let kept: Vec<&str> = value
+            .split(':')
+            .filter(|entry| !entry.is_empty() && !entry.starts_with(appdir))
+            .collect();
+        let rest = (!kept.is_empty()).then(|| kept.join(":"));
+        if rest.as_deref() != Some(value.as_str()) {
+            changes.push((name, rest));
+        }
+    }
+    changes
+}
+
 fn command(cmd: &Launch, cwd: &Path) -> Command {
     let mut process = Command::new(&cmd.program);
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        for (name, value) in outside_bundle(std::env::vars(), &appdir) {
+            match value {
+                Some(value) => process.env(name, value),
+                None => process.env_remove(name),
+            };
+        }
+    }
     process
         .args(&cmd.args)
         .envs(cmd.env.iter().cloned())
@@ -515,6 +554,41 @@ pub fn tail(path: &Path, max_lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_does_not_inherit_the_appimage_bundle() {
+        let appdir = "/tmp/.mount_abc123";
+        let vars = [
+            ("PYTHONHOME", "/tmp/.mount_abc123/usr/"),
+            ("PYTHONPATH", "/tmp/.mount_abc123/usr/share/pyshared/:"),
+            ("GTK_PATH", "/tmp/.mount_abc123//usr/lib/gtk-3.0"),
+            (
+                "PATH",
+                "/tmp/.mount_abc123/usr/bin/:/tmp/.mount_abc123/bin/:/home/me/.cargo/bin:/usr/bin",
+            ),
+            (
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_abc123/usr/lib/:/tmp/.mount_abc123/lib64/:",
+            ),
+            ("HOME", "/home/me"),
+            ("TOP_PYTHON", "/opt/python/bin/python3"),
+        ]
+        .map(|(n, v)| (n.to_string(), v.to_string()));
+        let mut changes = outside_bundle(vars, appdir);
+        changes.sort();
+        let change = |name: &str, value: Option<&str>| (name.to_string(), value.map(String::from));
+        assert_eq!(
+            changes,
+            vec![
+                change("GTK_PATH", None),
+                change("LD_LIBRARY_PATH", None),
+                change("PATH", Some("/home/me/.cargo/bin:/usr/bin")),
+                change("PYTHONHOME", None),
+                change("PYTHONPATH", None),
+            ]
+        );
+        assert!(outside_bundle([("PATH".to_string(), "/usr/bin".to_string())], "").is_empty());
+    }
 
     #[test]
     fn parses_progress_lines() {

@@ -36,9 +36,6 @@ launchers pass and replaces such an installation in place: same folder
 (`%LOCALAPPDATA%\To Recomp Launcher`), `uninstall.exe`, Add/Remove Programs entry and shortcuts. Its
 `uninstall.exe` is also how the program knows it can update itself. Keep those names unchanged.
 
-A pull request that touches the packaging runs the same builds without publishing, and the
-Linux/Windows artifacts can be downloaded from the run.
-
 ## Version numbers and cutting a release
 
 Nobody edits a version by hand. [release-please](https://github.com/googleapis/release-please)
