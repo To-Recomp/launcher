@@ -22,6 +22,36 @@ lspci -nnk 2>/dev/null | grep -A3 -E 'VGA|3D|Display' | grep -E 'VGA|3D|Display|
 ls /usr/share/vulkan/icd.d /etc/vulkan/icd.d 2>/dev/null
 command -v vulkaninfo >/dev/null && timeout 15 vulkaninfo --summary 2>&1 | grep -E 'deviceName|driverName|apiVersion|ERROR'
 
+section screens
+command -v kscreen-doctor >/dev/null &&
+  timeout 15 kscreen-doctor -o 2>&1 | sed 's/\x1b\[[0-9;]*m//g' |
+  grep -E 'Output|enabled|disabled|connected|priority|Geometry|Scale'
+
+# Asks KWin for the windows of the given processes; it answers through the journal.
+kwin_windows() {
+  local script name="to-recomp-diagnose-$$-$RANDOM"
+  script=$(mktemp --suffix=.js)
+  cat >"$script" <<EOF
+const pids = [$(echo "$1" | xargs | tr ' ' ',')];
+const all = workspace.windowList();
+console.warn("$name total " + all.length);
+for (const w of all) {
+  if (!pids.includes(w.pid)) continue;
+  const g = w.frameGeometry;
+  console.warn("$name window '" + w.caption + "' class=" + w.resourceClass + " at " + g.x + "," + g.y +
+    " size " + g.width + "x" + g.height + " output=" + (w.output ? w.output.name : "none") +
+    " minimized=" + w.minimized + " hidden=" + w.hidden + " opacity=" + w.opacity +
+    " skipTaskbar=" + w.skipTaskbar + " onAllDesktops=" + w.onAllDesktops);
+}
+EOF
+  busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting loadScript ss "$script" "$name" >/dev/null 2>&1 &&
+    busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting start >/dev/null 2>&1
+  sleep 2
+  journalctl --user --since '-30s' --no-pager -o cat 2>/dev/null | grep -F "$name " | sed "s/.*$name //"
+  busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting unloadScript s "$name" >/dev/null 2>&1
+  rm -f "$script"
+}
+
 section "session services (each call should answer at once)"
 ask() {
   local name=$1 start end status error
@@ -47,11 +77,13 @@ run() {
   log=$(mktemp)
   # Its own process group: only what it started is inspected and stopped.
   # "$@" holds env's options and variables: options must come first.
-  setsid env "$@" RUST_BACKTRACE=1 "$app" >"$log" 2>&1 &
+  setsid env "$@" RUST_BACKTRACE=1 WAYLAND_DEBUG=1 "$app" >"$log" 2>&1 &
   pid=$!
   sleep "$wait_s"
   if ps -o pid= -g "$pid" >/dev/null; then
     echo "still running after ${wait_s}s"
+    echo "-- windows known to KWin"
+    kwin_windows "$(ps -o pid= -g "$pid")"
     ps -o pid,stat,pcpu,rss,wchan:24,comm -g "$pid"
     for p in $(ps -o pid= -g "$pid"); do
       for task in /proc/"$p"/task/*; do
@@ -65,8 +97,14 @@ run() {
     wait "$pid"
     echo "exited with status $?"
   fi
+  # WAYLAND_DEBUG lines start with a timestamp in brackets.
+  echo "-- wayland protocol (window setup and errors)"
+  grep -E '^\[[0-9:. ]+\]' "$log" |
+    grep -E 'get_toplevel|set_app_id|set_title|set_minimized|xdg_toplevel[#@][0-9]+\.|wl_surface[#@][0-9]+\.(enter|leave)|wl_display[#@]1\.error' |
+    head -40
+  echo "buffers attached: $(grep -cE '^\[[0-9:. ]+\].*wl_surface[#@][0-9]+\.attach\(wl_buffer' "$log")"
   echo "-- output"
-  tail -40 "$log"
+  grep -vE '^\[[0-9:. ]+\]' "$log" | tail -40
   rm -f "$log"
 }
 
