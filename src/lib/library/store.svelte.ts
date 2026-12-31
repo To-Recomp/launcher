@@ -15,6 +15,7 @@ import {
   type InputView,
   type InstallationView,
   type InstanceState,
+  type InstanceView,
   type ProgressEvent,
   type StageEvent,
   type TaskView,
@@ -71,6 +72,8 @@ export class LibraryStore {
 
   #unlisten: (() => void)[] = [];
   #checking = new Set<string>();
+  /** The instances whose build is being checked. */
+  #checkingBuilds = new Set<string>();
   /**
    * The install and preparation jobs this session is running. Events travel separately from the command's
    * answer, so one sent just before a job ended (a cancel) can arrive after it: without this it would
@@ -147,6 +150,26 @@ export class LibraryStore {
       this.#dueAt.set(game.id, Date.now() + UPDATE_RETRY_MS); // offline or limited by GitHub
     } finally {
       this.#checking.delete(game.id);
+    }
+  }
+
+  /**
+   * Asks the release's check command, when it has one, whether a prepared instance is still current, and
+   * reloads the library if the answer changes what can be done with it. The backend keeps the answer, so
+   * asking again costs nothing.
+   */
+  async checkBuild(gameId: string, instance: InstanceView) {
+    const key = prepareJob(gameId, instance.id);
+    if (!this.installationOf(gameId)?.checksBuild || instance.state === "notPrepared") return;
+    if (this.#checkingBuilds.has(key) || this.#running.has(key)) return;
+    this.#checkingBuilds.add(key);
+    try {
+      const checked = await api.checkInstance(gameId, instance.platform);
+      if (checked.state !== instance.state) await this.refresh();
+    } catch {
+      // The state stays what the releases say.
+    } finally {
+      this.#checkingBuilds.delete(key);
     }
   }
 

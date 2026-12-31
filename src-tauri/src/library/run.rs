@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -146,6 +146,49 @@ pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// How to ask the program to stop, when its manifest says it can; without it, it is killed.
+    pub cancel_file: Option<CancelFile>,
+}
+
+/// The file whose appearance tells a step to stop, and how long it then has to end by itself.
+pub struct CancelFile {
+    pub path: PathBuf,
+    pub grace: Duration,
+}
+
+/// Long enough to stop the compiler and remove what was half written.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// A check reads what was built (and may first unpack the release's tools): longer is a hang.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Exit status of a check command for a build that has to be made again.
+const CHECK_STALE: i32 = 10;
+const CANCEL_PLACEHOLDER: &str = "{cancel_file}";
+
+impl Launch {
+    /// Adds a `prepare.cancel_args` to the command line, `{cancel_file}` naming `path`. A manifest
+    /// without them leaves the step to be killed on cancel.
+    pub fn cancellable(
+        mut self,
+        location: &Instance,
+        cancel_args: &[String],
+        path: PathBuf,
+    ) -> Result<Launch, String> {
+        if cancel_args.is_empty() {
+            return Ok(self);
+        }
+        for template in cancel_args {
+            let pieces = template
+                .split(CANCEL_PLACEHOLDER)
+                .map(|piece| location.expand_text(piece))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.args.push(pieces.join(&path.to_string_lossy()));
+        }
+        self.cancel_file = Some(CancelFile {
+            path,
+            grace: CANCEL_GRACE,
+        });
+        Ok(self)
+    }
 }
 
 /// Program, arguments and environment of a `start` or `prepare` entry, with the variables every
@@ -178,6 +221,7 @@ pub fn build(
         program: find_program(ctx.location, program)?,
         args: expand_all(args, ctx)?,
         env: vars,
+        cancel_file: None,
     })
 }
 
@@ -381,7 +425,7 @@ fn log_line(log: &mut File, text: &str) {
 }
 
 /// Runs the step with no window, reporting its `progress` lines, until it ends or `cancel`
-/// is set. Everything it prints goes to `log`. `tmp` is emptied before and removed after.
+/// or `stop` is set. Everything it prints goes to `log`. `tmp` is emptied before and removed after.
 pub fn run_prepare(
     cmd: &Launch,
     install: &Path,
@@ -391,6 +435,89 @@ pub fn run_prepare(
     stop: &AtomicBool,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<(), RunError> {
+    let (process, mut log) = scratch_step(cmd, install, tmp, log_path)?;
+    let mut explained: Option<String> = None;
+    let ran = run_to_end(
+        process,
+        cmd.cancel_file.as_ref(),
+        &mut log,
+        &|| cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed),
+        &mut |line| {
+            if let Some(why) = parse_failure(line) {
+                explained = Some(why);
+            }
+            if let Some(progress) = parse_line(line) {
+                on_progress(progress);
+            }
+        },
+    );
+    let result = ran.and_then(|status| {
+        if status.success() {
+            return Ok(());
+        }
+        let code = status.code().map_or("none".to_string(), |c| c.to_string());
+        Err(RunError::Failed(match explained {
+            Some(why) => format!(
+                "The preparation failed: {why} (exit code {code}). The log has the details."
+            ),
+            None => format!("The preparation failed (exit code {code}). The log has the details."),
+        }))
+    });
+    let _ = fs::remove_dir_all(tmp);
+    match &result {
+        Ok(()) => log_line(&mut log, "-- finished"),
+        Err(RunError::Cancelled) => log_line(&mut log, "-- cancelled"),
+        Err(RunError::Failed(m)) => log_line(&mut log, &format!("-- {m}")),
+    }
+    result
+}
+
+/// Runs a release's check command: `Some(true)` when the build is up to date (exit 0),
+/// `Some(false)` when it has to be made again (exit 10), `None` when the check couldn't tell (any
+/// other end, not started, `abort` set, or no answer in time).
+pub fn run_check(
+    cmd: &Launch,
+    install: &Path,
+    tmp: &Path,
+    log_path: &Path,
+    abort: &AtomicBool,
+) -> Option<bool> {
+    let (process, mut log) = scratch_step(cmd, install, tmp, log_path).ok()?;
+    let started = Instant::now();
+    let ran = run_to_end(
+        process,
+        cmd.cancel_file.as_ref(),
+        &mut log,
+        &|| abort.load(Ordering::Relaxed) || started.elapsed() > CHECK_TIMEOUT,
+        &mut |_| {},
+    );
+    let _ = fs::remove_dir_all(tmp);
+    let verdict = match &ran {
+        Ok(status) => match status.code() {
+            Some(0) => Some(true),
+            Some(CHECK_STALE) => Some(false),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    let end = match (verdict, ran) {
+        (Some(true), _) => "up to date".to_string(),
+        (Some(false), _) => "needs rebuild".to_string(),
+        (None, Ok(status)) => format!("the check failed ({status})"),
+        (None, Err(RunError::Cancelled)) => "stopped".to_string(),
+        (None, Err(RunError::Failed(message))) => message,
+    };
+    log_line(&mut log, &format!("-- {end}"));
+    verdict
+}
+
+/// The process and the log of a step that runs with no window: its scratch `TMPDIR` is emptied.
+fn scratch_step(
+    cmd: &Launch,
+    install: &Path,
+    tmp: &Path,
+    log_path: &Path,
+) -> Result<(Command, File), RunError> {
     let fail = |m: String| RunError::Failed(m);
     let _ = fs::remove_dir_all(tmp);
     fs::create_dir_all(tmp).map_err(|e| fail(format!("Can't create {}: {e}", tmp.display())))?;
@@ -404,19 +531,11 @@ pub fn run_prepare(
         &mut log,
         &format!("$ {} {}", cmd.program.display(), cmd.args.join(" ")),
     );
-
     let mut process = command(cmd, install);
     for name in ["TMPDIR", "TEMP", "TMP"] {
         process.env(name, tmp);
     }
-    let result = run_to_end(process, &mut log, cancel, stop, on_progress);
-    let _ = fs::remove_dir_all(tmp);
-    match &result {
-        Ok(()) => log_line(&mut log, "-- finished"),
-        Err(RunError::Cancelled) => log_line(&mut log, "-- cancelled"),
-        Err(RunError::Failed(m)) => log_line(&mut log, &format!("-- {m}")),
-    }
-    result
+    Ok((process, log))
 }
 
 /// Starts a process, trying again for a moment when its program file is still "busy" (ETXTBSY on
@@ -435,13 +554,20 @@ fn spawn_retrying(command: &mut Command) -> std::io::Result<Child> {
     }
 }
 
+/// Runs the process to its end, its output going to `log` and `on_line`. Once `cancelled` says
+/// so, it is stopped: asked to through `cancel_file` when there is one, and killed with what it
+/// started when there is none or it hasn't ended in time.
 fn run_to_end(
     mut process: Command,
+    cancel_file: Option<&CancelFile>,
     log: &mut File,
-    cancel: &AtomicBool,
-    stop: &AtomicBool,
-    on_progress: &mut dyn FnMut(Progress),
-) -> Result<(), RunError> {
+    cancelled: &dyn Fn() -> bool,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<ExitStatus, RunError> {
+    // The step refuses to start when the file is already there (left by a launcher that was killed).
+    if let Some(file) = cancel_file {
+        let _ = fs::remove_file(&file.path);
+    }
     process.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = spawn_retrying(&mut process)
         .map_err(|e| RunError::Failed(format!("Can't start the preparation: {e}")))?;
@@ -456,20 +582,23 @@ fn run_to_end(
     }
     drop(tx);
 
-    let mut explained: Option<String> = None;
     let mut handle = |line: String, log: &mut File| {
         log_line(log, &line);
-        if let Some(why) = parse_failure(&line) {
-            explained = Some(why);
-        }
-        if let Some(progress) = parse_line(&line) {
-            on_progress(progress);
-        }
+        on_line(&line);
     };
+    // Set once the step was asked to stop: when it is killed if it is still there.
+    let mut kill_at: Option<Instant> = None;
     loop {
-        if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
-            kill_tree(&mut child);
-            return Err(RunError::Cancelled);
+        if kill_at.is_none() && cancelled() {
+            match cancel_file.filter(|file| File::create(&file.path).is_ok()) {
+                Some(file) => kill_at = Some(Instant::now() + file.grace),
+                None => {
+                    kill_at = Some(Instant::now());
+                }
+            }
+        }
+        if kill_at.is_some_and(|at| Instant::now() >= at) {
+            break;
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => handle(line, log),
@@ -482,21 +611,25 @@ fn run_to_end(
                     break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // It closed its output; it may still be running.
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
         }
     }
-    let status = child.wait().map_err(|e| RunError::Failed(e.to_string()))?;
-    if status.success() {
-        Ok(())
+    let result = if kill_at.is_some() {
+        kill_tree(&mut child);
+        Err(RunError::Cancelled)
     } else {
-        let code = status.code().map_or("none".to_string(), |c| c.to_string());
-        Err(RunError::Failed(match explained {
-            Some(why) => format!(
-                "The preparation failed: {why} (exit code {code}). The log has the details."
-            ),
-            None => format!("The preparation failed (exit code {code}). The log has the details."),
-        }))
+        child.wait().map_err(|e| RunError::Failed(e.to_string()))
+    };
+    if let Some(file) = cancel_file {
+        let _ = fs::remove_file(&file.path);
     }
+    result
 }
 
 /// Starts the game with its output going to `log_path`.
@@ -588,6 +721,26 @@ mod tests {
             ]
         );
         assert!(outside_bundle([("PATH".to_string(), "/usr/bin".to_string())], "").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_that_ignores_its_cancel_file_is_killed_after_the_grace_time() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("cancel");
+        let file = CancelFile {
+            path: path.clone(),
+            grace: Duration::from_millis(300),
+        };
+        let mut process = Command::new("sleep");
+        process.arg("60");
+        std::os::unix::process::CommandExt::process_group(&mut process, 0);
+        let mut log = File::create(dir.path().join("l.log")).unwrap();
+        let started = Instant::now();
+        let ran = run_to_end(process, Some(&file), &mut log, &|| true, &mut |_| {});
+        assert!(matches!(ran, Err(RunError::Cancelled)));
+        assert!(started.elapsed() >= file.grace && started.elapsed() < Duration::from_secs(30));
+        assert!(!path.exists());
     }
 
     #[test]

@@ -20,6 +20,10 @@ export const setInstanceInput = (gameId: string, platform: string, inputId: stri
 export const prepareInstance = (gameId: string, platform: string, inputs: Record<string, string>, acknowledged = false) =>
   invoke<InstanceView>("prepare_instance", { gameId, platform, inputs, acknowledged });
 
+/** Runs the release's check command on a prepared instance (at most once per release) and returns how it then stands. */
+export const checkInstance = (gameId: string, platform: string) =>
+  invoke<InstanceView>("check_instance_build", { gameId, platform });
+
 export const startGame = (gameId: string, platform: string) => invoke<void>("start_game", { gameId, platform });
 
 export const cancelJob = (job: string) => invoke<void>("cancel_job", { job });

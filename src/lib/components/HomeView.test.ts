@@ -33,7 +33,7 @@ const input = (id: string, kinds = ["file"], optional = false) => ({ id, label: 
 
 function installed(state: InstanceState | null, extra: Partial<InstallationView> = {}): InstallationView {
   return {
-    gameId: "toe", repository: "To-Recomp/toe", tag: "v1", inputs: [input("disc1")], prepareLabel: null, canPrepare: true, keepsCopy: false,
+    gameId: "toe", repository: "To-Recomp/toe", tag: "v1", inputs: [input("disc1")], prepareLabel: null, canPrepare: true, keepsCopy: false, checksBuild: false,
     instances: state ? [{ id: "ps1", platform: "PS1", state, inputs: {} }] : [], ...extra,
   };
 }
