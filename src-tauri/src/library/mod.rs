@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -42,6 +42,8 @@ pub struct Env {
     pub min_free_bytes: u64,
     /// GitHub API answers kept on disk.
     pub cache: github_cache::Cache,
+    /// What the releases' check commands answered.
+    pub checks: Checks,
 }
 
 impl Env {
@@ -53,6 +55,7 @@ impl Env {
             launcher_version: env!("CARGO_PKG_VERSION"),
             min_free_bytes: MIN_FREE_BYTES,
             cache: github_cache::Cache::disabled(),
+            checks: Checks::default(),
         }
     }
 }
@@ -70,6 +73,8 @@ pub struct InstallationView {
     pub can_prepare: bool,
     /// A rebuild after an update starts from what the last run kept, not from the dump.
     pub keeps_copy: bool,
+    /// The release can check a build (`check_instance`).
+    pub checks_build: bool,
     pub instances: Vec<InstanceView>,
 }
 
@@ -153,8 +158,9 @@ fn installation_view(
     let mut instances = Vec::new();
     for (id, instance) in env.library.instances(game_id)? {
         let location = env.library.location(game_id, &id)?;
+        let checked = env.checks.verdict(game_id, &id, &record.tag);
         instances.push(InstanceView {
-            state: store::instance_state(&manifest, record, &instance, &location),
+            state: store::instance_state(&manifest, record, &instance, &location, checked),
             id,
             platform: instance.platform,
             inputs: instance.inputs,
@@ -168,6 +174,10 @@ fn installation_view(
         prepare_label: manifest.prepare.as_ref().and_then(|p| p.label.clone()),
         can_prepare: manifest.prepare.is_some() || !manifest.inputs.is_empty(),
         keeps_copy: manifest.prepare.as_ref().is_some_and(|p| p.keeps_copy),
+        checks_build: manifest
+            .prepare
+            .as_ref()
+            .is_some_and(|p| !p.check_args.is_empty()),
         instances,
     })
 }
@@ -257,6 +267,14 @@ fn download_and_unpack(
     read_manifest(&unpacked)?; // a release the launcher can't run is never installed
 
     let release_dir = env.library.release_dir(game_id)?;
+    // A check still running would keep the release's files in use.
+    let checks: Vec<_> = env
+        .library
+        .instances(game_id)?
+        .into_iter()
+        .map(|(id, _)| env.checks.of(game_id, &id))
+        .collect();
+    let _held: Vec<_> = checks.iter().map(|check| check.hold()).collect();
     let old = work.join("previous");
     if release_dir.exists() {
         fs::rename(&release_dir, &old)
@@ -275,6 +293,7 @@ fn download_and_unpack(
         sha256: release.sha256.clone(),
     };
     env.library.save_installation(game_id, &record)?;
+    drop(_held);
     progress(Progress {
         fraction: Some(1.0),
         message: format!("Installed {}", release.tag),
@@ -344,6 +363,9 @@ pub fn prepare(
     let manifest = read_manifest(&release_dir)?;
     let id = store::instance_id(platform);
     let location = library.location(game_id, &id)?;
+    // One run at a time on an instance, and what was checked is about to change.
+    let check = env.checks.of(game_id, &id);
+    let _held = check.hold();
     let mut instance = library.instance_record(game_id, &id, platform)?;
 
     validate_inputs(&manifest, &picked)?;
@@ -398,6 +420,11 @@ pub fn prepare(
             &prepare.args,
             &prepare.env,
             env.launcher_version,
+        )?
+        .cancellable(
+            &location,
+            &prepare.cancel_args,
+            library.instance_dir(game_id, &id)?.join("prepare.cancel"),
         )?;
         let tmp = release_dir.join(".recomplauncher-tmp");
         let log = library.instance_dir(game_id, &id)?.join("prepare.log");
@@ -465,7 +492,7 @@ pub fn prepare(
     instance.accepted_notes = told.filter(store::PrepareNotes::needs_attention);
     library.save_instance_record(game_id, &id, &instance)?;
 
-    let state = store::instance_state(&manifest, &record, &instance, &location);
+    let state = store::instance_state(&manifest, &record, &instance, &location, None);
     if state != InstanceState::Ready {
         return Err("The preparation finished but the game's files aren't all there. The log has the details.".to_string());
     }
@@ -521,8 +548,9 @@ pub fn set_input(
         instance.accepted_notes = None;
         library.save_instance_record(game_id, &id, &instance)?;
     }
+    let checked = env.checks.verdict(game_id, &id, &record.tag);
     Ok(InstanceView {
-        state: store::instance_state(&manifest, &record, &instance, &location),
+        state: store::instance_state(&manifest, &record, &instance, &location, checked),
         id,
         platform: platform.to_string(),
         inputs: instance.inputs,
@@ -544,7 +572,10 @@ pub fn start(
     let id = store::instance_id(platform);
     let location = library.location(game_id, &id)?;
     let instance = library.instance_record(game_id, &id, platform)?;
-    if store::instance_state(&manifest, &record, &instance, &location) != InstanceState::Ready {
+    let checked = env.checks.verdict(game_id, &id, &record.tag);
+    if store::instance_state(&manifest, &record, &instance, &location, checked)
+        != InstanceState::Ready
+    {
         return Err("This game isn't ready: prepare it first.".to_string());
     }
 
@@ -591,6 +622,82 @@ pub fn start(
     Ok(())
 }
 
+/// Asks the release's check command whether the build of a prepared instance is still current, and
+/// answers with the instance as it then stands. It is asked once per installed release, until the
+/// next preparation or deletion; nothing is run for a release without the command, an instance that
+/// was never prepared, or while another check or a preparation holds the instance.
+pub fn check_instance(env: &Env, game_id: &str, platform: &str) -> Result<InstanceView, String> {
+    let library = &env.library;
+    let record = library
+        .installation(game_id)?
+        .ok_or("This game isn't installed yet.")?;
+    let release_dir = library.release_dir(game_id)?;
+    let manifest = read_manifest(&release_dir)?;
+    let id = store::instance_id(platform);
+    let location = library.location(game_id, &id)?;
+    let instance = library.instance_record(game_id, &id, platform)?;
+
+    if let Some(prepare) = &manifest.prepare {
+        let check = env.checks.of(game_id, &id);
+        let free = check.run.try_lock();
+        if free.is_ok()
+            && !prepare.check_args.is_empty()
+            && instance.prepared_release.is_some()
+            && check
+                .verdict
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|(of, _)| *of != record.tag)
+        {
+            let inputs: BTreeMap<String, PathBuf> = instance
+                .inputs
+                .iter()
+                .map(|(k, v)| (k.clone(), PathBuf::from(v)))
+                .filter(|(_, p)| p.exists())
+                .collect();
+            let ctx = Context {
+                location: &location,
+                manifest: &manifest,
+                inputs: &inputs,
+                without_copy: true,
+            };
+            let dir = library.instance_dir(game_id, &id)?;
+            let launch = run::build(
+                &ctx,
+                &prepare.program,
+                &prepare.check_args,
+                &prepare.env,
+                env.launcher_version,
+            )
+            .and_then(|launch| {
+                launch.cancellable(&location, &prepare.cancel_args, dir.join("check.cancel"))
+            });
+            // A command that can't even be put together is a check that can't tell.
+            let verdict = launch.ok().and_then(|launch| {
+                run::run_check(
+                    &launch,
+                    &release_dir,
+                    &dir.join("check-tmp"),
+                    &dir.join("check.log"),
+                    &check.abort,
+                )
+            });
+            // One that was interrupted is asked again.
+            if !check.abort.load(Ordering::Relaxed) {
+                *check.verdict.lock().unwrap() = Some((record.tag.clone(), verdict));
+            }
+        }
+    }
+    let checked = env.checks.verdict(game_id, &id, &record.tag);
+    Ok(InstanceView {
+        state: store::instance_state(&manifest, &record, &instance, &location, checked),
+        id,
+        platform: platform.to_string(),
+        inputs: instance.inputs,
+    })
+}
+
 pub fn read_log(
     env: &Env,
     game_id: &str,
@@ -620,6 +727,8 @@ pub fn remove_build(env: &Env, game_id: &str, platform: &str) -> Result<(), Stri
     }
     let manifest = read_manifest(&env.library.release_dir(game_id)?)?;
     let location = env.library.location(game_id, &id)?;
+    let check = env.checks.of(game_id, &id);
+    let _held = check.hold();
     let mut keep: Vec<PathBuf> = manifest
         .saves
         .iter()
@@ -676,6 +785,51 @@ fn prune(dir: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The checks of this session, by game and instance.
+#[derive(Clone, Default)]
+pub struct Checks(Arc<Mutex<ByInstance>>);
+
+/// Checks by game and instance id.
+type ByInstance = HashMap<(String, String), Arc<Check>>;
+
+#[derive(Default)]
+pub struct Check {
+    /// Held while the check command runs, and by whatever must not run beside it.
+    run: Mutex<()>,
+    /// Tells a running check to stop.
+    abort: AtomicBool,
+    /// The release the command was asked about and its answer (`None`: it couldn't tell).
+    verdict: Mutex<Option<(String, Option<bool>)>>,
+}
+
+impl Checks {
+    fn of(&self, game_id: &str, instance: &str) -> Arc<Check> {
+        let key = (game_id.to_string(), instance.to_string());
+        Arc::clone(self.0.lock().unwrap().entry(key).or_default())
+    }
+
+    /// Whether the build is up to date, when the check of this release said.
+    fn verdict(&self, game_id: &str, instance: &str, tag: &str) -> Option<bool> {
+        let check = self.of(game_id, instance);
+        let verdict = check.verdict.lock().unwrap();
+        verdict
+            .as_ref()
+            .filter(|(of, _)| of == tag)
+            .and_then(|(_, answer)| *answer)
+    }
+}
+
+impl Check {
+    /// Stops a running check, forgets its answer and keeps another from starting.
+    fn hold(&self) -> MutexGuard<'_, ()> {
+        self.abort.store(true, Ordering::Relaxed);
+        let held = self.run.lock().unwrap_or_else(|e| e.into_inner());
+        self.abort.store(false, Ordering::Relaxed);
+        *self.verdict.lock().unwrap() = None;
+        held
+    }
 }
 
 /// Running jobs by key (`install:<game>`, `prepare:<game>/<instance>`, `game:<game>/<instance>`):
@@ -769,6 +923,7 @@ pub(crate) fn app_env(app: &tauri::AppHandle) -> Result<Env, String> {
         .map_err(|e| format!("No place to keep GitHub's answers: {e}"))?;
     let mut env = Env::new(root, api);
     env.cache = github_cache::Cache::in_dir(cache);
+    env.checks = app.state::<Checks>().inner().clone();
     Ok(env)
 }
 
@@ -923,6 +1078,16 @@ pub fn start_game(
     Ok(())
 }
 
+/// Runs the release's check command for a prepared instance, when it has one (see `check_instance`).
+#[tauri::command(async)]
+pub fn check_instance_build(
+    app: tauri::AppHandle,
+    game_id: String,
+    platform: String,
+) -> Result<InstanceView, String> {
+    check_instance(&app_env(&app)?, &game_id, &platform)
+}
+
 /// Stops an install or a preparation.
 #[tauri::command]
 pub fn cancel_job(jobs: tauri::State<Jobs>, job: String) {
@@ -1022,13 +1187,15 @@ pub fn diagnostic_subject(
                 paths.push((path.clone(), format!("{{input:{id}}}")));
             }
             if let Ok(manifest) = read_manifest(&env.library.release_dir(game_id)?) {
-                game.state =
-                    match store::instance_state(&manifest, &record, &instance, &location) {
-                        InstanceState::NotPrepared => "not prepared",
-                        InstanceState::Ready => "ready",
-                        InstanceState::NeedsRebuild => "needs rebuild",
-                    }
-                    .to_string();
+                let checked = env.checks.verdict(game_id, &instance_id, &record.tag);
+                game.state = match store::instance_state(
+                    &manifest, &record, &instance, &location, checked,
+                ) {
+                    InstanceState::NotPrepared => "not prepared",
+                    InstanceState::Ready => "ready",
+                    InstanceState::NeedsRebuild => "needs rebuild",
+                }
+                .to_string();
             }
         } else {
             game.state = "not prepared".to_string();

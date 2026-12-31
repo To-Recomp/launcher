@@ -121,7 +121,7 @@ describe("App", () => {
 
   it("shows what is installed in the sidebar and finds the settings of the selected platform", async () => {
     library.librarySnapshot.mockResolvedValue([
-      { gameId: "tos", repository: "To-Recomp/tos", tag: "v1", inputs: [], prepareLabel: null, canPrepare: false, keepsCopy: false,
+      { gameId: "tos", repository: "To-Recomp/tos", tag: "v1", inputs: [], prepareLabel: null, canPrepare: false, keepsCopy: false, checksBuild: false,
         instances: [{ id: "gamecube", platform: "GameCube", state: "ready", inputs: {} }] },
     ]);
     library.instanceLocation.mockImplementation(async (game: string, platform: string) =>
@@ -139,7 +139,7 @@ describe("App", () => {
   it("quick plays the game from the sidebar on the console it was last played on, without opening anything first", async () => {
     localStorage.setItem("lastPlayed.tos", "PlayStation 2");
     library.librarySnapshot.mockResolvedValue([
-      { gameId: "tos", repository: "To-Recomp/tos", tag: "v1", inputs: [], prepareLabel: null, canPrepare: false, keepsCopy: false,
+      { gameId: "tos", repository: "To-Recomp/tos", tag: "v1", inputs: [], prepareLabel: null, canPrepare: false, keepsCopy: false, checksBuild: false,
         instances: [
           { id: "gamecube", platform: "GameCube", state: "ready", inputs: {} },
           { id: "playstation-2", platform: "PlayStation 2", state: "ready", inputs: {} },
@@ -161,7 +161,7 @@ describe("App", () => {
     cleanup();
 
     library.librarySnapshot.mockResolvedValue([
-      { gameId: "toe", repository: "To-Recomp/toe", tag: "v1", inputs: [], prepareLabel: null, canPrepare: false, keepsCopy: false, instances: [] },
+      { gameId: "toe", repository: "To-Recomp/toe", tag: "v1", inputs: [], prepareLabel: null, canPrepare: false, keepsCopy: false, checksBuild: false, instances: [] },
     ]);
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: "More actions" }));

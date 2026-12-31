@@ -5,6 +5,7 @@ import type { Game, Platform } from "../catalog/games";
 const api = vi.hoisted(() => ({
   librarySnapshot: vi.fn(),
   latestReleaseTag: vi.fn(),
+  checkInstance: vi.fn(),
   installGame: vi.fn(),
   prepareInstance: vi.fn(),
   setInstanceInput: vi.fn(),
@@ -31,6 +32,7 @@ function installation(state: InstanceState | null, extra: Partial<InstallationVi
   return {
     gameId: "tos", repository: game.repository, tag: "v1", inputs: [disc("disc1"), disc("disc2"), disc("dlc", true)],
     prepareLabel: "Building the game", canPrepare: true, keepsCopy: true,
+    checksBuild: false,
     instances: state ? [{ id: "gamecube", platform: "GameCube", state, inputs: {} }] : [],
     ...extra,
   };
@@ -105,6 +107,23 @@ describe("LibraryStore state", () => {
     vi.advanceTimersByTime(61 * 1000);
     await store.checkUpdate(game);
     expect(store.updateAvailable("tos")).toBe("v2");
+  });
+
+  it("reloads the library only when a release's check says a build stands otherwise", async () => {
+    const store = new LibraryStore();
+    api.librarySnapshot.mockResolvedValue([installation("ready", { checksBuild: true })]);
+    await store.start();
+    const instance = () => store.installationOf("tos")!.instances[0];
+
+    api.checkInstance.mockResolvedValue({ ...instance(), state: "ready" });
+    await store.checkBuild("tos", instance());
+    expect(api.librarySnapshot).toHaveBeenCalledTimes(1);
+
+    api.checkInstance.mockResolvedValue({ ...instance(), state: "needsRebuild" });
+    api.librarySnapshot.mockResolvedValue([installation("needsRebuild", { checksBuild: true })]);
+    await store.checkBuild("tos", instance());
+    expect(api.checkInstance).toHaveBeenLastCalledWith("tos", "GameCube");
+    expect(store.instanceState("tos", platform)).toBe("needsRebuild");
   });
 
   it("maps installations to the sidebar state and the instance state", async () => {

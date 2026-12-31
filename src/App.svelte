@@ -145,6 +145,12 @@
   $effect(() => {
     if (game) void library.checkUpdate(game);
   });
+  // A release with a check command says which of its builds have to be made again.
+  $effect(() => {
+    for (const installation of library.installations) {
+      for (const instance of installation.instances) void library.checkBuild(installation.gameId, instance);
+    }
+  });
 
   /** Quick play from the sidebar: starts the console the game was last played on (else its most recent ready one). */
   function quickPlay(id: string) {

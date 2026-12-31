@@ -14,7 +14,7 @@
   `RECOMPLAUNCHER*` variables and a scratch `TMPDIR`, shows the step's `progress 0.4 text` lines (and, when it fails, the text of its
   `result failed <code> <text>` line in the error),
   logs everything to `prepare.log`, needs 1 GB free, and can cancel (the program and what it
-  started are killed). Afterwards **the game starts without the files**, unless its `start`
+  started are killed, after being asked to stop when it declares `cancel_args`, see below). Afterwards **the game starts without the files**, unless its `start`
   arguments name an input.
   A step that works in several tasks can report them (a launcher extension, ignored by
   RecompLauncher): `stage-start <id> <i>/<n> <title>`, `stage-progress <id> <done>/<total> <text>`
@@ -34,13 +34,43 @@
   step said in `instance.json` (`prepare_notes`, since a resumed verification doesn't say it
   again; `accepted_notes` is what the player agreed to); choosing another file forgets both.
   `tos-prepare` prints these lines.
+- **Launcher extensions of `prepare`** (both optional, lists of arguments; RecompLauncher and
+  earlier versions of this launcher ignore them):
+
+  ```json
+  "prepare": {
+    "program": ["tos-prepare"],
+    "args": ["{input:disc1}", "{input:disc2}", "--data", "{data}", "--resume"],
+    "cancel_args": ["--cancel-file", "{cancel_file}"],
+    "check_args": ["--data", "{data}", "--check"]
+  }
+  ```
+
+  - `cancel_args`: added after `args` (and after `check_args`), for a program that can stop
+    cleanly. `{cancel_file}`, which the list must contain, is a file that doesn't exist when the
+    program starts. To cancel, the launcher creates it and lets the program end by itself for 30
+    seconds, then kills it and what it started. The launcher removes the file, the program never
+    has to. Without `cancel_args` cancelling kills at once. This matters most on Windows, which has
+    no signal to ask a windowless program to stop.
+  - `check_args`: runs `program` (with `prepare.env`) only to ask whether what was built is still
+    current: exit status **0** up to date, **10** to be made again, anything else "can't tell". It
+    gets the same placeholders as `args`, except that the player's copy is never passed (arguments
+    naming it are left out), and must not build anything. See **Checking a build** below.
+- **Checking a build** (`check_args`): each prepared instance is checked in the background, once
+  per installed release and launcher session, and again after a preparation or a deleted build.
+  Exit 10 shows `needs rebuild` even with the same release (a rebuild that was cancelled or
+  failed half way); exit 0 shows `ready` even after an update, since the program says the new
+  release would build the same thing. Until it has answered, or when it can't tell (another status,
+  not startable, over 5 minutes), the releases are compared as for a game without `check_args`. A
+  missing `done` file or another chosen file means `needs rebuild` whatever it says. Its output is
+  in the instance's `check.log`.
 - **Update detection:** each installed game asks for the release an install would fetch now
   (`latest_release_tag`, read from the same cached listing as the home page's notes) when the
   library changes or the game is opened, but at most every 15 minutes (a minute after a failure).
   When it isn't the installed tag the game's page shows an **Update** button next to the main one
   and says which release is available; the main button keeps playing the installed one meanwhile.
 - **Update**: installing a newer release replaces the release folder only. Instances stay, and
-  show `needs rebuild`. With `prepare.keeps_copy` the rebuild starts from what the last run kept
+  show `needs rebuild` (unless the release's `check_args` command says the build is current). With `prepare.keeps_copy` the rebuild starts from what the last run kept
   in the instance, not from the dump (the launcher leaves out arguments naming the copy);
   otherwise the earlier files are reused if they still exist, and asked for if not.
 - **Choosing another file** (`set_instance_input`, from the game's settings → Game → Files): the file
@@ -88,16 +118,16 @@
   `ETag`, and a repository once missing is looked up again); `game_releases` accepts
   `refresh: true` to do the same for the notes.
 
-States: `not prepared`, `ready`, `needs rebuild` (prepared for another release, or a file listed in
-`done` is gone). The sidebar shows a quick play button for a ready game and nothing for the others.
+States: `not prepared`, `ready`, `needs rebuild` (prepared for another release, or said to be stale
+by the `check_args` command, another file chosen, or a file listed in `done` is gone). The sidebar shows a quick play button for a ready game and nothing for the others.
 
 ```
 <app data>/games/<game id>/installation.json
                           release/                 {install}
-                          instances/<id>/instance.json, data/, prepare.log, game.log
+                          instances/<id>/instance.json, data/, prepare.log, check.log, game.log
 ```
 `<id>` is the platform lowercased (`gamecube`, `xbox-series-x-s`).
 
 Development: `TO_RECOMP_LIBRARY` moves the library, `TO_RECOMP_GITHUB_API` points at another
-GitHub API (a fake release server). Not done: the manifest's `check` (the game's own `prepare`
+GitHub API (a fake release server). Not done: an input's `check` (the game's own `prepare`
 verifies the dumps), `dumps`, `prepare.options`, `folders`/`actions`, a stuck-step timeout.

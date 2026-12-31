@@ -24,6 +24,7 @@ pub fn run() {
             Ok(())
         })
         .manage(library::Jobs::default())
+        .manage(library::Checks::default())
         .on_window_event(behavior::on_window_event)
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -48,6 +49,7 @@ pub fn run() {
             library::game_license,
             library::latest_release_tag,
             library::prepare_instance,
+            library::check_instance_build,
             library::set_instance_input,
             library::start_game,
             library::cancel_job,

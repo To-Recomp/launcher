@@ -86,7 +86,8 @@ impl PrepareNotes {
 pub enum InstanceState {
     NotPrepared,
     Ready,
-    /// Prepared before, but the release changed or the prepared files are gone.
+    /// Prepared before, but the release changed (or its check command says the build is stale),
+    /// another file was chosen or the prepared files are gone.
     NeedsRebuild,
 }
 
@@ -245,12 +246,15 @@ pub fn referenced_inputs(templates: &[String]) -> Vec<String> {
     ids
 }
 
-/// What the player can do with an instance of this release.
+/// What the player can do with an instance of this release. `checked` is what the release's check
+/// command said about the build (`true`: up to date), when it was asked and could tell; it then
+/// stands instead of comparing the releases.
 pub fn instance_state(
     manifest: &Manifest,
     installation: &InstallationRecord,
     record: &InstanceRecord,
     location: &Instance,
+    checked: Option<bool>,
 ) -> InstanceState {
     // Files the game is started with must still be there (a deleted disc image is asked for again).
     let mut start_templates: Vec<String> = Vec::new();
@@ -281,7 +285,8 @@ pub fn instance_state(
         .done
         .iter()
         .all(|file| location.resolve(file).is_ok_and(|p| p.exists()));
-    if *prepared != installation.tag || !done_ok || record.inputs_changed {
+    let current = checked.unwrap_or_else(|| *prepared == installation.tag);
+    if !current || !done_ok || record.inputs_changed {
         InstanceState::NeedsRebuild
     } else if inputs_ok {
         InstanceState::Ready

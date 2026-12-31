@@ -786,6 +786,122 @@ fn a_preparation_can_be_cancelled_and_stops_the_program() {
         .contains("-- cancelled"));
 }
 
+/// The manifest with the launcher's two extensions on its `prepare` step.
+fn manifest_with_extensions() -> String {
+    manifest("").replace(
+        r#""keeps_copy": true"#,
+        r#""keeps_copy": true,
+    "cancel_args": ["--cancel-file", "{cancel_file}"],
+    "check_args": ["--check", "--data", "{data}"]"#,
+    )
+}
+
+#[test]
+fn a_step_with_a_cancel_file_is_asked_to_stop_and_ends_by_itself() {
+    let s = setup();
+    s.fake
+        .publish_ok("v1.0.0", &good_release(&manifest_with_extensions()));
+    do_install(&s).unwrap();
+    let dir = TempDir::new().unwrap();
+    let picked = discs(dir.path(), "HANG", "two");
+    let cancel = AtomicBool::new(false);
+    let location = instance_location(&s);
+    let cancel_file = location.data.parent().unwrap().join("prepare.cancel");
+    // Left by a launcher that was killed: the step would refuse to start with it there.
+    fs::create_dir_all(cancel_file.parent().unwrap()).unwrap();
+    fs::write(&cancel_file, "").unwrap();
+
+    let result = prepare(&s.env, GAME, "GameCube", picked, false, &cancel, &mut |p| {
+        if p.message == "Working" {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+
+    assert_eq!(result.unwrap_err(), CANCELLED);
+    assert!(
+        location.data.join("stopped-cleanly").exists(),
+        "the step was killed instead of being left to stop"
+    );
+    assert!(!cancel_file.exists());
+}
+
+#[test]
+fn the_check_command_says_whether_a_build_is_to_be_made_again() {
+    let mut s = setup();
+    s.fake
+        .publish_ok("v1.0.0", &good_release(&manifest_with_extensions()));
+    do_install(&s).unwrap();
+    let check = |s: &Setup| check_instance(&s.env, GAME, "GameCube").unwrap().state;
+    // Nothing was prepared: nothing to ask about.
+    assert_eq!(check(&s), InstanceState::NotPrepared);
+    let dir = TempDir::new().unwrap();
+    do_prepare(&s, discs(dir.path(), "one", "two")).unwrap();
+    let location = instance_location(&s);
+    let answer = |code: &str| fs::write(location.data.join("check-exit"), code).unwrap();
+    let asked =
+        || fs::read_to_string(location.data.join("checks.txt")).map_or(0, |t| t.lines().count());
+
+    // Stale with the same release, told once: the answer is kept.
+    answer("10");
+    assert_eq!(check(&s), InstanceState::NeedsRebuild);
+    assert_eq!(check(&s), InstanceState::NeedsRebuild);
+    assert_eq!(asked(), 1);
+    assert_eq!(
+        snapshot(&s.env)[0].instances[0].state,
+        InstanceState::NeedsRebuild
+    );
+    assert!(start(&s.env, GAME, "GameCube", |_| {}).is_err());
+    // A preparation forgets it.
+    assert_eq!(
+        do_prepare(&s, BTreeMap::new()).unwrap().state,
+        InstanceState::Ready
+    );
+
+    // After an update the releases differ, but the check knows the build is still current.
+    s.fake
+        .publish_ok("v2.0.0", &good_release(&manifest_with_extensions()));
+    s.env.cache = github_cache::Cache::disabled();
+    do_install(&s).unwrap();
+    answer("0");
+    assert_eq!(
+        snapshot(&s.env)[0].instances[0].state,
+        InstanceState::NeedsRebuild,
+        "not asked yet"
+    );
+    assert_eq!(check(&s), InstanceState::Ready);
+    assert_eq!(snapshot(&s.env)[0].instances[0].state, InstanceState::Ready);
+
+    // A check that fails says nothing: the releases are compared, and it isn't asked again.
+    s.fake
+        .publish_ok("v3.0.0", &good_release(&manifest_with_extensions()));
+    do_install(&s).unwrap();
+    answer("7");
+    let before = asked();
+    assert_eq!(check(&s), InstanceState::NeedsRebuild);
+    assert_eq!(check(&s), InstanceState::NeedsRebuild);
+    assert_eq!(asked(), before + 1);
+    assert!(
+        fs::read_to_string(location.data.parent().unwrap().join("check.log"))
+            .unwrap()
+            .contains("-- the check failed")
+    );
+}
+
+#[test]
+fn a_release_without_a_check_command_is_not_run_to_tell_its_state() {
+    let s = setup();
+    installed_and_published(&s);
+    let dir = TempDir::new().unwrap();
+    do_prepare(&s, discs(dir.path(), "one", "two")).unwrap();
+    assert!(!snapshot(&s.env)[0].checks_build);
+    assert_eq!(
+        check_instance(&s.env, GAME, "GameCube").unwrap().state,
+        InstanceState::Ready
+    );
+    let location = instance_location(&s);
+    assert!(!location.data.join("checks.txt").exists());
+}
+
 #[test]
 fn preparation_needs_free_space() {
     let mut s = setup();
@@ -1103,6 +1219,7 @@ fn json_wire_format_matches_the_frontend_types() {
         prepare_label: None,
         can_prepare: true,
         keeps_copy: true,
+        checks_build: false,
         instances: vec![InstanceView {
             id: "gc".into(),
             platform: "GC".into(),
@@ -1115,7 +1232,7 @@ fn json_wire_format_matches_the_frontend_types() {
         serde_json::json!({
             "gameId": "tos", "repository": "To-Recomp/tos-recomp", "tag": "v1",
             "inputs": [{ "id": "disc1", "label": "Disc 1", "role": "disc", "optional": false, "kinds": ["file"], "extensions": ["iso"] }],
-            "prepareLabel": null, "canPrepare": true, "keepsCopy": true,
+            "prepareLabel": null, "canPrepare": true, "keepsCopy": true, "checksBuild": false,
             "instances": [{ "id": "gc", "platform": "GC", "state": "needsRebuild", "inputs": { "disc1": "/iso/tos.iso" } }]
         })
     );

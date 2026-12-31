@@ -29,6 +29,8 @@ export interface InstallationView {
   prepareLabel: string | null;
   canPrepare: boolean;
   keepsCopy: boolean;
+  /** The release can check whether a build is still current (`checkInstance`). */
+  checksBuild: boolean;
   instances: InstanceView[];
 }
 
