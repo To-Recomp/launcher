@@ -41,16 +41,16 @@
   <Row label={t("game.about.installedRelease")}><span class="muted">{tag ?? t("game.about.notInstalled")}</span></Row>
   <ActionRow label={t("game.about.repository")} value={repository} action={t("game.about.open")} onrun={() => openLink(repositoryUrl(repository))} />
   {#if license}
-    {@const link = license}
+    {const link = $derived(license)}
     <ActionRow label={t("game.about.license")} value={link.name} action={t("game.about.open")} onrun={() => openLink(link.url)} />
   {:else}
     <Row label={t("game.about.license")}><span class="muted">{license === undefined ? t("game.about.loading") : t("game.about.notPublished")}</span></Row>
   {/if}
   {#if location}
-    {@const folders = location}
+    {const folders = $derived(location)}
     <ActionRow label={t("game.about.installFolder")} value={folders.installDir} action={t("game.about.open")} onrun={() => revealFile(folders.installDir)} />
     {#if folders.dataDir}
-      {@const data = folders.dataDir}
+      {const data = $derived(folders.dataDir)}
       <ActionRow label={t("game.about.dataFolder")} value={data} action={t("game.about.open")} onrun={() => revealFile(data)} />
     {/if}
   {/if}

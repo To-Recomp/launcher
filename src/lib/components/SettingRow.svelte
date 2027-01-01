@@ -16,7 +16,7 @@
 
 <Row label={setting.label} help={setting.help} disabled={!setting.enabled}>
   {#if control.type === "choices"}
-    {@const custom = control.value === null ? (control.custom ?? "Custom") : null}
+    {const custom = $derived(control.value === null ? (control.custom ?? "Custom") : null)}
     {#if control.style === "toggle"}
       <Toggle label={setting.label} checked={control.value === 1} onchange={(on) => onchange({ type: "choice", index: on ? 1 : 0 })} />
     {:else if control.style === "segmented"}

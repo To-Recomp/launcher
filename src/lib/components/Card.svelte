@@ -4,7 +4,7 @@
   let { featured = false, children }: { featured?: boolean; children: Snippet } = $props();
 </script>
 
-<article class="card" class:featured>
+<article class={['card', { featured }]}>
   {@render children()}
 </article>
 

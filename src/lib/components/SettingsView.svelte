@@ -160,7 +160,7 @@
       <button
         role="tab"
         aria-selected={name === tab}
-        class:active={name === tab}
+        class={{ active: name === tab }}
         disabled={!enabled(name)}
         onclick={() => (tab = name)}
       >
@@ -184,7 +184,7 @@
         <Row label={file.label} labelMax="22%">
           <div class="file-control">
             {#if file.path}
-              {@const [head, tail] = splitPath(file.path)}
+              {const [head, tail] = $derived(splitPath(file.path))}
               <span class="path" title={file.path}>
                 <span class="head">{head}</span><span class="tail">{tail}</span>
               </span>

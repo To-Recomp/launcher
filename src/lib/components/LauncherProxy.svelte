@@ -120,7 +120,7 @@
   <Row label={t("launcher.proxy.saveLabel")} help={t("launcher.proxy.saveHelp")}>
     <div class="pair">
       {#if notice}
-        <span class="notice" class:failed={notice.failed} role={notice.failed ? "alert" : "status"}>{notice.text}</span>
+        <span class={['notice', { failed: notice.failed }]} role={notice.failed ? "alert" : "status"}>{notice.text}</span>
       {/if}
       <button onclick={save}>{t("launcher.proxy.save")}</button>
     </div>

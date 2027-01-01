@@ -32,7 +32,7 @@
   });
 </script>
 
-<div class="row" class:selected style:--item-accent={accent}>
+<div class={['row', { selected }]} style:--item-accent={accent}>
   <button class="item" title={game.name} aria-current={selected ? "true" : undefined} onclick={onselect}>
     <span class="badge">{game.icon}</span>
     <span class="text">

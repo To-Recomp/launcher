@@ -32,7 +32,7 @@
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="diagnostic-title">
     <h2 id="diagnostic-title">{t("game.diagnostic.title")}</h2>
     {#if diagnostic.file}
-      {@const file = diagnostic.file}
+      {const file = $derived(diagnostic.file)}
       <p class="warning" role="note">{t("game.diagnostic.warning")}</p>
       <p class="muted">
         {#each tParts("game.diagnostic.saved", ["file", "repository"]) as part, i (i)}
@@ -49,7 +49,7 @@
     {#if copied}<p class="muted" role="status">{t("game.diagnostic.copied")}</p>{/if}
     <div class="buttons">
       {#if diagnostic.file}
-        {@const file = diagnostic.file}
+        {const file = $derived(diagnostic.file)}
         <button class="primary" onclick={copy}>{t("game.diagnostic.copy")}</button>
         <button onclick={() => run(() => revealFile(file.path))}>{t("game.diagnostic.openFolder")}</button>
         <button onclick={() => run(() => openIssues(diagnostic.repository))}>{t("game.diagnostic.openIssues")}</button>

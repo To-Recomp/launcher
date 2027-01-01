@@ -17,7 +17,7 @@
   } = $props();
 </script>
 
-<div class="row" class:disabled>
+<div class={['row', { disabled }]}>
   <div class="text" style:max-width={labelMax} style:flex-shrink={labelMax ? "0" : undefined}>
     <span>{label}</span>
     {#if help}<small>{help}</small>{/if}
