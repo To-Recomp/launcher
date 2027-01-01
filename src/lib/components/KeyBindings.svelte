@@ -37,8 +37,7 @@
         {#each action.keys as key, index (index)}
           <span class="chip-group">
             <button
-              class="chip"
-              class:listening={isListening(action, index)}
+              class={['chip', { listening: isListening(action, index) }]}
               aria-label={isListening(action, index)
                 ? t("game.keys.pressFor", { action: action.label })
                 : t("game.keys.binding", { action: action.label, key })}

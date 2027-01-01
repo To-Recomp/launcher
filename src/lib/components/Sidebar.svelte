@@ -84,8 +84,7 @@
         </button>
       {/if}
       <button
-        class="gear"
-        class:active={launcherActive}
+        class={['gear', { active: launcherActive }]}
         aria-label={t("shell.sidebar.launcherSettings")}
         title={t("shell.sidebar.launcherSettings")}
         aria-pressed={launcherActive}

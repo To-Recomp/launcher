@@ -101,7 +101,7 @@
   }}
 />
 
-<div class="dropdown" class:captioned={caption} bind:this={root}>
+<div class={['dropdown', { captioned: caption }]} bind:this={root}>
   <button
     type="button"
     class="trigger"
@@ -127,7 +127,7 @@
       </span>
     </span>
   </button>
-  <span class="chevron" class:open><Icon name="chevron-down" size={16} /></span>
+  <span class={['chevron', { open }]}><Icon name="chevron-down" size={16} /></span>
   {#if open}
     <ul class="menu" id="{id}-list" role="listbox" aria-label={label} bind:this={menu}>
       {#each options as option, i (option)}
@@ -137,9 +137,7 @@
           id="{id}-{i}"
           role="option"
           aria-selected={option === value}
-          class:active={i === active && !isDisabled(i)}
-          class:selected={option === value}
-          class:disabled={isDisabled(i)}
+          class={{ active: i === active && !isDisabled(i), selected: option === value, disabled: isDisabled(i) }}
           aria-disabled={isDisabled(i) ? "true" : undefined}
           onpointerenter={() => !isDisabled(i) && (active = i)}
           onclick={() => choose(i)}

@@ -259,7 +259,7 @@
 />
 
 <section class="home">
-  <h1 class:has-logo={logo}>
+  <h1 class={{ 'has-logo': logo }}>
     {#if logo}
       <img
         src={logo}
@@ -284,7 +284,7 @@
       value={platform?.platform ?? ""}
       onchange={onplatform}
     />
-    <div class="split" class:has-menu={hasMenu} bind:this={split}>
+    <div class={['split', { 'has-menu': hasMenu }]} bind:this={split}>
       <button class="main" disabled={unusable} onclick={primary.run}>
         <Icon name={primary.icon} size={20} />
         <span class="label">
@@ -369,7 +369,7 @@
           aria-valuemax="100"
           aria-valuenow={active.fraction === null ? undefined : Math.round(active.fraction * 100)}
         >
-          <span class:indeterminate={active.fraction === null} style:width="{(active.fraction ?? 0.3) * 100}%"></span>
+          <span class={{ indeterminate: active.fraction === null }} style:width="{(active.fraction ?? 0.3) * 100}%"></span>
         </div>
         {#if tasks.length > 0}
           <ol class="tasks" aria-label={t("game.home.tasks")}>
@@ -437,9 +437,9 @@
   {:else}
     <div class="cards">
       {#each releases ?? [] as note, i (note.tag)}
-        {@const { entries, more } = releaseEntries(note.body, 2)}
+        {const { entries, more } = $derived(releaseEntries(note.body, 2))}
         <Card featured={i === 0}>
-          <span class="meta" class:accent={i === 0}>
+          <span class={['meta', { accent: i === 0 }]}>
             {(i === 0 ? [note.tag, releaseDate(note.publishedAt)] : [releaseDate(note.publishedAt)]).filter(Boolean).join(" · ")}
           </span>
           <h3>{i === 0 ? (note.name ?? note.tag) : cardTitle(note)}</h3>

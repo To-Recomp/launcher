@@ -49,7 +49,7 @@
   <div class="action">
     {#if value}<span class="value" title={value}>{value}</span>{/if}
     {#if result}
-      <span class="result" class:failed={result.failed} role={result.failed ? "alert" : "status"}>{result.text}</span>
+      <span class={['result', { failed: result.failed }]} role={result.failed ? "alert" : "status"}>{result.text}</span>
     {/if}
     <button disabled={busy} onclick={run} onblur={() => (asking = false)}>{asking ? confirm : action}</button>
   </div>

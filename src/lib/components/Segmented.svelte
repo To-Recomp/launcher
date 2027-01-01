@@ -12,7 +12,7 @@
     <button
       role="radio"
       aria-checked={option === value}
-      class:active={option === value}
+      class={{ active: option === value }}
       onclick={() => onchange(option)}
     >
       {option}
