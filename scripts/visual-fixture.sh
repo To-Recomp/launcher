@@ -6,11 +6,12 @@
 #
 #   scripts/visual-fixture.sh <dir> <fake_game binary>
 #
-# Prints the environment that makes the launcher use it. Example (X11 or XWayland):
+# Prints the environment that makes the launcher use it. Example (X11 or XWayland), after
+# `cargo build --release --example fake_game` and `cargo build --release`:
 #
-#   eval "$(scripts/visual-fixture.sh /var/tmp/launcher-visual target/debug/examples/fake_game)"
+#   eval "$(scripts/visual-fixture.sh /var/tmp/launcher-visual target/release/examples/fake_game)"
 #   (cd "$FIXTURE_CATALOG_DIR" && python3 -m http.server 8765 --bind 127.0.0.1) &
-#   GDK_BACKEND=x11 to-recomp-launcher &
+#   env -u WAYLAND_DISPLAY target/release/to-recomp-launcher &   # without WAYLAND_DISPLAY, GPUI opens an X11 window
 #
 # The instance starts as "needs rebuild" (its files were chosen again), so the Home page offers
 # "Prepare again": click it and the release and warnings appear under the action status.
@@ -35,6 +36,25 @@ cat >"$release/recomplauncher.json" <<'JSON'
     { "id": "disc1", "label": "Disc 1", "role": "disc", "formats": [{ "type": "file", "extensions": ["iso"] }] },
     { "id": "disc2", "label": "Disc 2", "role": "disc", "formats": [{ "type": "file", "extensions": ["iso"] }] }
   ],
+  "config": [{ "id": "main", "format": "toml", "file": "{data}/game.toml" }],
+  "settings": [
+    { "id": "vsync", "label": "VSync", "tab": "Display",
+      "choices": [{ "label": "Off", "set": { "vsync": "false" } }, { "label": "On", "set": { "vsync": "true" } }],
+      "defaults": { "vsync": "true" } },
+    { "id": "size", "label": "Window size", "tab": "Display",
+      "choices": [
+        { "label": "1280 x 720", "set": { "window/width": "1280" } }, { "label": "1600 x 900", "set": { "window/width": "1600" } },
+        { "label": "1920 x 1080", "set": { "window/width": "1920" } }, { "label": "2560 x 1440", "set": { "window/width": "2560" } }],
+      "defaults": { "window/width": "1280" } },
+    { "id": "volume", "label": "Volume", "tab": "Display",
+      "slider": { "key": "audio/volume", "min": 0, "max": 1, "step": 0.1 },
+      "defaults": { "audio/volume": "0.5" } },
+    { "id": "name", "label": "Player name", "tab": "Display", "text": { "key": "player/name" } },
+    { "id": "keys", "label": "Keyboard", "tab": "Display",
+      "bindings": { "separator": "|", "max": 2, "actions": [{ "label": "Cross", "key": "key.cross" }] },
+      "defaults": { "key.cross": "Space" } }
+  ],
+  "saves": ["{data}/saves"],
   "prepare": {
     "program": ["fake-game"],
     "args": ["--prepare", "--data", "{data}", "--disc={input:disc1}", "--disc={input:disc2}"],

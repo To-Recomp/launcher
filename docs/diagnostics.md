@@ -42,5 +42,4 @@ is taken for an IP.
 
 ## Backend commands
 
-`build_report`, `pending_panic`, `dismiss_panic` (`src-tauri/src/diagnostics/`). The opener plugin
-may only open `https://github.com/*/*/issues[/new]`.
+`diagnostics::build_report` and the panic hook (`src/diagnostics/`). The launcher only opens `https://github.com/*/*/issues[/new]`.

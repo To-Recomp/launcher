@@ -20,28 +20,25 @@ A `group` the manifest adds later that is not one of the first three gets a card
 About. The launcher is dark only: there is no theme setting.
 
 - **Engine:** the same one as a game's Settings (`docs/settings-manifest.md`), fed with a
-  manifest built into the launcher (`src-tauri/src/launcher_settings/manifest.json`) instead of
+  manifest built into the launcher (`src/launcher_settings/manifest.json`) instead of
   one read from a release. Controls, `group` headings, `when`, validation and messages are the
   same. `tab` is ignored (one page, sections by `group`), and `in: "args"` isn't used.
 - **Where:** values live in `launcher.json` in the app's config folder (`config` of the
   manifest, `{data}` is that folder).
-- **Commands:** `load_launcher_settings` and `set_launcher_setting` (`{ id, input }`), returning
-  the refreshed view like `load_settings` and `set_setting`.
+- **Code:** `launcher_settings::load_view` and `change_view`, returning the refreshed view like the
+  game settings do.
 - **Adding a setting:** add it to the built-in manifest; whatever it controls reads
-  `launcher.json`. What the engine has no control for uses the dedicated rows, placed in
-  `LauncherSettingsView` next to the manifest's sections:
-  - `FolderRow`: shows a path (or "Default") and a "Choose…" button opening the folder dialog.
-  - `ActionRow`: a button that runs an async action, disabled while it runs, with its result
-    or failure next to it.
-  - `Row`: the shared layout (label, help, control) that `SettingRow` also uses.
-- **Restart to apply:** a setting that only applies on the next start (the games folder) calls
-  `restartNeeded.mark()` (`src/lib/launcher/restart.svelte.ts`); the page then shows a banner
-  with "Restart now" (`restart_launcher` command).
+  `launcher.json`. What the engine has no control for uses the dedicated rows of
+  `src/ui/launcher_settings.rs`, placed next to the manifest's sections: `folder_row` (a path, or
+  "Default", and a "Choose…" button opening the folder dialog), and `ActionRow` (a button that runs
+  an async action, disabled while it runs, with its result or failure next to it).
+- **Restart to apply:** a setting that only applies on the next start (the games folder) sets
+  `restart_needed` (`src/ui/app.rs`); the page then shows a banner with "Restart now".
 
 ## About
 
 - **Launcher** (bottom of the launcher page): version, license, repository, "Report a bug" for
-  the launcher's own issues, credits of what it is built with (`CREDITS` in `src/lib/data.ts`) and
+  the launcher's own issues, credits of what it is built with (`CREDITS` in `src/ui/launcher_settings.rs`) and
   the non-affiliation notice.
 - **Game** (Settings → About of the selected game): name, console, installed release, repository,
   license (read from GitHub by `game_license`; "Not published" when it has none or GitHub can't be
@@ -77,7 +74,8 @@ is updated another way.
   releases listing). Changing it discards what the other channel had found.
 - **Launcher version** row: "Check now" and, when something newer exists, "Install and restart".
   The sidebar button keeps its own check-and-install click.
-- Commands: `check_launcher_update` (no install), `update_launcher`, `launcher_update_preferences`.
+- Code: `src/updater.rs` (`check` finds an update without installing it, `install` downloads,
+  verifies and installs it); the preferences are read by `launcher_settings::update_preferences`.
 
 ## Updates: game list
 
@@ -90,7 +88,7 @@ development switch, see `docs/catalog.md`).
 ## Application: behavior
 
 - **Start with the system** (Linux and Windows; hidden elsewhere): registers or removes the
-  launcher through `tauri-plugin-autostart` (an `.desktop` entry in `~/.config/autostart`, or the
+  launcher through the `auto-launch` crate (`src/platform/autostart.rs`; an `.desktop` entry in `~/.config/autostart`, or the
   `Run` key of the registry; an AppImage registers its own path). The switch shows what the
   system says, not a saved value, so an entry removed by hand shows as off.
 - **Keep running in the notification area** (`behavior.tray`): closing the window hides it and a
@@ -124,7 +122,7 @@ sidebar. A logo of muted tints (silver, slate) takes the hue of those. A leftove
 ## Network: proxy
 
 One proxy for every request the launcher makes: the game list, GitHub release lookups and game
-downloads (`ureq`), and the launcher update (the updater's reqwest). `src-tauri/src/net` owns it.
+downloads (`ureq`), and the launcher update. `src/net` owns it.
 
 - **Modes:** *System* leaves each client on its defaults: the `HTTP_PROXY` / `HTTPS_PROXY` /
   `ALL_PROXY` / `NO_PROXY` variables, plus the Windows Internet settings. Other desktops' own proxy
@@ -143,7 +141,7 @@ downloads (`ureq`), and the launcher update (the updater's reqwest). `src-tauri/
   out directly instead.
 - **Diagnostics:** the proxy's host and user name are hidden in diagnostic files, panic files
   included.
-- A SOCKS5 proxy also carries the updater (reqwest's `socks` feature is on).
+- A SOCKS5 proxy also carries the updater (`ureq`'s `socks-proxy` feature is on).
 
 ## Network: download speed limit
 

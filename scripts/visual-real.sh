@@ -18,7 +18,7 @@
 #
 #   eval "$(scripts/visual-real.sh /var/tmp/launcher-real ~/.local/share/org.torecomp.launcher/games/tos/release \
 #            tos GameCube disc1.iso disc2.iso)"
-#   GDK_BACKEND=x11 to-recomp-launcher &
+#   env -u WAYLAND_DISPLAY target/release/to-recomp-launcher &   # without WAYLAND_DISPLAY, GPUI opens an X11 window
 set -euo pipefail
 
 usage() { echo "usage: visual-real.sh <dir> <release dir> <game id> <platform> <input path>... [-- <program> <args>...]" >&2; exit 2; }

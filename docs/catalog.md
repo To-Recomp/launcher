@@ -6,7 +6,7 @@ The sidebar is built from `catalog.json` of [`To-Recomp/catalog`](https://github
 - **Startup:** the saved copy is shown at once; a conditional request (`If-None-Match` with the
   saved `ETag`) then downloads a newer one if there is one. Games are ordered by first Japanese
   release year, whatever the order of the file.
-- **Validation:** the download is checked against `src-tauri/src/catalog/catalog-1.schema.json`
+- **Validation:** the download is checked against `src/catalog/catalog-1.schema.json`
   (a copy of the catalog repository's `schema/catalog-1.json`; update it when that file changes)
   plus unique game ids and unique platforms per game. Unknown fields are ignored.
 - **Failure:** offline, a server error, an oversized (over 1 MiB) or invalid catalog never
