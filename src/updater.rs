@@ -162,6 +162,8 @@ mod online {
     use std::process::Command;
     use std::time::Duration;
 
+    use ureq::tls::{RootCerts, TlsConfig};
+
     use super::protocol::{self, ApiRelease, Update};
 
     const REPOSITORY: &str = "To-Recomp/launcher";
@@ -177,13 +179,20 @@ mod online {
         url: &str,
         timeout: Option<Duration>,
     ) -> Result<ureq::http::Response<ureq::Body>, String> {
+        // The system's certificates too: a proxy that inspects TLS signs with its own.
+        let tls = TlsConfig::builder()
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
         let agent: ureq::Agent = crate::net::agent_builder()?
+            .tls_config(tls)
             .timeout_global(timeout)
             .build()
             .into();
-        agent
-            .get(url)
-            .header("User-Agent", USER_AGENT)
+        let mut request = agent.get(url).header("User-Agent", USER_AGENT);
+        if url.contains("/repos/") {
+            request = request.header("Accept", "application/vnd.github+json");
+        }
+        request
             .call()
             .map_err(|e| format!("Update check failed: {e}"))
     }
@@ -204,7 +213,8 @@ mod online {
             format!("https://github.com/{REPOSITORY}/releases/latest/download/latest.json");
         if prerelease {
             let api = std::env::var(API_ENV).unwrap_or_else(|_| DEFAULT_API.to_string());
-            let listing = text(&format!("{api}/repos/{REPOSITORY}/releases?per_page=10"))?;
+            let listing = text(&format!("{api}/repos/{REPOSITORY}/releases?per_page=10"))
+                .map_err(|e| format!("Can't look for pre-releases: {e}"))?;
             let releases: Vec<ApiRelease> = serde_json::from_str(&listing)
                 .map_err(|e| format!("GitHub's answer is unreadable: {e}"))?;
             // No release carries one yet: the stable address is the only place left to look.

@@ -81,9 +81,13 @@ impl Game {
 
 /// The game's name without its "Tales of (the)" prefix.
 pub fn short_name(name: &str) -> &str {
-    name.strip_prefix("Tales of the ")
-        .or_else(|| name.strip_prefix("Tales of "))
-        .unwrap_or(name)
+    ["Tales of the ", "Tales of "]
+        .into_iter()
+        .find(|prefix| {
+            name.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
+        .map_or(name, |prefix| &name[prefix.len()..])
 }
 
 pub fn games(catalog: &Catalog) -> Vec<Game> {
@@ -143,6 +147,7 @@ mod tests {
             ("Tales of Symphonia", "S"),
             ("Tales of Destiny 2", "D2"),
             ("Tales of the Abyss", "A"),
+            ("tales of vesperia", "V"),
         ] {
             assert_eq!(game(name, vec![]).initials(), initials);
         }

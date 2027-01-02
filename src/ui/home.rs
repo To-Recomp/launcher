@@ -3,8 +3,8 @@
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    deferred, div, img, point, px, relative, AnyElement, Context, FontWeight, ImageSource, Role,
-    SharedString, Window,
+    deferred, div, img, px, relative, AnyElement, App, Context, FocusHandle, FontWeight,
+    ImageSource, KeyDownEvent, MouseButton, Role, SharedString, Toggled, Window,
 };
 
 use crate::catalog::{Maturity, State};
@@ -15,9 +15,13 @@ use super::app::{busy, Launcher, LogKind, View};
 use super::assets;
 use super::format;
 use super::model::{short_name, Game, Platform};
+use super::shell::{hover_icon, scroll_focus};
 use super::store::{self, TaskState, Tone};
-use super::theme::{alpha, color, gradient, Theme};
-use super::widgets::{button, dropdown, icon, outline, progress, spinner, Choice, DropdownEvent};
+use super::theme::{alpha, color, gradient, mix, Theme};
+use super::widgets::{
+    button, dropdown, icon, outline, progress, selectable, spinner, tooltip, Choice, DropdownEvent,
+};
+use super::{FocusNext, FocusPrevious};
 
 /// The letters of every logo stand on the same line: this far from its top to its baseline, and
 /// what hangs under it takes the room below, inside `LOGO_BOX`.
@@ -140,38 +144,67 @@ impl Launcher {
                 cx,
             ))
             .child(self.status_card(theme, game, platform, state, installed, cx))
-            .when_some(self.store.log.clone(), |d, log| {
-                d.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .mt(px(12.))
-                        .h(px(260.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .rounded(px(12.))
-                        .bg(theme.sunken)
-                        .child(
-                            div()
-                                .id("log")
-                                .aria_label(t("game.home.log"))
-                                .size_full()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.log_scroll)
-                                .p(px(16.))
-                                .font_family(assets::MONO)
-                                .text_size(px(11.))
-                                .child(log),
-                        )
-                        .vertical_scrollbar(&self.log_scroll),
-                )
-            })
+            .children(self.log_box(theme, window, cx))
             // The releases sit at the bottom of the page.
             .child(div().flex_1())
             .child(self.releases(theme, game, cx))
             .into_any_element()
+    }
+
+    /// The log, as tall as its text up to a limit. The wheel scrolls the page only once the log
+    /// is at its end.
+    fn log_box(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let focus = scroll_focus("log-focus", window, cx);
+        let Some(log) = self.store.log.clone() else {
+            // The next box starts at the top.
+            self.log_scroll.set_offset(Default::default());
+            return None;
+        };
+        let scroll = self.log_scroll.clone();
+        // Where the log stood before the event: by now the box itself has scrolled.
+        let before = scroll.offset().y;
+        Some(
+            div()
+                .track_focus(&focus)
+                .on_scroll(move |e, window, cx| {
+                    let delta = e.delta.pixel_delta(window.line_height()).y;
+                    if (delta > px(0.) && before < px(0.))
+                        || (delta < px(0.) && before > -scroll.max_offset().y)
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .mt(px(12.))
+                .max_h(px(260.))
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(12.))
+                .bg(theme.sunken)
+                .child(
+                    div()
+                        .id("log")
+                        .role(Role::Group)
+                        .aria_label(t("game.home.log"))
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.log_scroll)
+                        .p(px(16.))
+                        .font_family(assets::MONO)
+                        .text_size(px(11.))
+                        .child(selectable("log-text", log)),
+                )
+                .vertical_scrollbar(&self.log_scroll)
+                .into_any_element(),
+        )
     }
 
     fn logo_title(&mut self, theme: &Theme, game: &Game, window: &Window) -> AnyElement {
@@ -179,6 +212,7 @@ impl Launcher {
         let heading = div()
             .id("title")
             .role(Role::Heading)
+            .aria_level(1)
             .aria_label(title.clone())
             .flex_none()
             .mt(px(32.));
@@ -262,6 +296,7 @@ impl Launcher {
             open,
             false,
             window,
+            cx,
             move |event, w, cx| select(&event, w, cx),
         );
 
@@ -363,10 +398,26 @@ impl Launcher {
 
         if has_menu {
             let menu_open = self.open.as_ref().is_some_and(|(id, _)| id == "menu");
-            let toggle = cx.listener(move |this, _: &(), _, cx| {
-                this.open = (!menu_open).then(|| ("menu".into(), 0));
-                cx.notify();
-            });
+            let [chevron, settings_focus, delete_focus] = window
+                .use_keyed_state("split-focus", cx, |_, cx| {
+                    std::array::from_fn::<FocusHandle, 3, _>(|_| {
+                        cx.focus_handle().tab_stop(true).tab_index(0)
+                    })
+                })
+                .read(cx)
+                .clone();
+            // Whether the menu showed when the chevron was pressed: the press itself closes it,
+            // as any press outside it does, so the click must not open it again.
+            let pressed = window.use_keyed_state("menu-press", cx, |_, _| None::<bool>);
+            let toggle = {
+                let pressed = pressed.clone();
+                cx.listener(move |this, _: &(), _, cx| {
+                    let shown = pressed.update(cx, |p, _| p.take()).unwrap_or(menu_open);
+                    this.open = (!shown).then(|| ("menu".into(), 0));
+                    cx.notify();
+                })
+            };
+            let (press, release) = (pressed.clone(), pressed);
             split = split
                 .child(
                     div()
@@ -382,6 +433,13 @@ impl Launcher {
                         false,
                         move |w, cx| toggle(&(), w, cx),
                     )
+                    .track_focus(&chevron)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        press.update(cx, |p, _| *p = Some(menu_open))
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                        release.update(cx, |p, _| *p = None)
+                    })
                     .aria_expanded(menu_open)
                     .w(px(40.))
                     .rounded_r(px(12.))
@@ -402,14 +460,60 @@ impl Launcher {
                     this.open = None;
                     cx.notify();
                 });
+                // The menu is drawn over the page, which puts it last in the Tab order: Tab
+                // goes through it right after the chevron instead.
+                let mut items = vec![settings_focus.clone()];
+                if has_build && !is_busy {
+                    items.push(delete_focus.clone());
+                }
+                let step = {
+                    let chevron = chevron.clone();
+                    move |forward: bool, window: &mut Window, cx: &mut App| {
+                        let at = items.iter().position(|h| h.is_focused(window));
+                        match at {
+                            None if forward && chevron.is_focused(window) => {
+                                window.focus(&items[0], cx)
+                            }
+                            None if forward => window.focus_next(cx),
+                            None => window.focus_prev(cx),
+                            Some(i) if forward && i + 1 < items.len() => {
+                                window.focus(&items[i + 1], cx)
+                            }
+                            Some(_) if forward => {
+                                window.focus(&chevron, cx);
+                                window.focus_next(cx);
+                            }
+                            Some(0) => window.focus(&chevron, cx),
+                            Some(i) => window.focus(&items[i - 1], cx),
+                        }
+                    }
+                };
+                let back = step.clone();
+                let escape = cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        this.open = None;
+                        window.focus(&chevron, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                });
                 let accent = theme.accent;
                 let item = |id: &'static str,
                             glyph: &'static str,
                             text: &'static str,
+                            focus: &FocusHandle,
                             disabled: bool,
+                            danger: bool,
                             run: Run| {
+                    let tint = if danger && !disabled {
+                        color(0xe65a56)
+                    } else {
+                        theme.text
+                    };
                     button(theme, id, text, disabled, run)
+                        .when(!disabled, |d| d.track_focus(focus))
                         .role(Role::MenuItem)
+                        .group(id)
                         .justify_start()
                         .gap(px(8.))
                         .px(px(12.))
@@ -417,25 +521,16 @@ impl Launcher {
                         .rounded(px(8.))
                         .text_size(px(13.))
                         .whitespace_nowrap()
-                        .when(!disabled, |d| d.hover(move |s| s.bg(alpha(accent, 0.16))))
-                        .child(icon(glyph, 16., theme.text))
+                        .when(!disabled, |d| {
+                            d.hover(move |s| s.bg(alpha(accent, 0.16)).text_color(tint))
+                        })
+                        .child(hover_icon(glyph, 16., theme.text, id, tint))
                         .child(text)
                 };
-                let viewport = window.viewport_size();
                 split = split
-                    .child(
-                        deferred(
-                            gpui_kit::anchored().position(point(px(0.), px(0.))).child(
-                                div()
-                                    .id("menu-away")
-                                    .w(viewport.width)
-                                    .h(viewport.height)
-                                    .occlude()
-                                    .on_click(move |_, w, cx| away(&(), w, cx)),
-                            ),
-                        )
-                        .with_priority(1),
-                    )
+                    .on_action(move |_: &FocusNext, window, cx| step(true, window, cx))
+                    .on_action(move |_: &FocusPrevious, window, cx| back(false, window, cx))
+                    .on_key_down(escape)
                     .child(
                         deferred(
                             div()
@@ -455,10 +550,14 @@ impl Launcher {
                                 .bg(theme.menu)
                                 .shadow_lg()
                                 .occlude()
+                                // A press elsewhere closes the menu and still does its job.
+                                .on_mouse_down_out(move |_, w, cx| away(&(), w, cx))
                                 .child(item(
                                     "menu-settings",
                                     "settings",
                                     t("game.home.settings"),
+                                    &settings_focus,
+                                    false,
                                     false,
                                     Box::new(move |w, cx| settings(&(), w, cx)),
                                 ))
@@ -467,7 +566,9 @@ impl Launcher {
                                         "menu-delete",
                                         "trash",
                                         t("game.home.deleteBuild"),
+                                        &delete_focus,
                                         is_busy,
+                                        true,
                                         Box::new(move |w, cx| delete(&(), w, cx)),
                                     ))
                                 }),
@@ -484,13 +585,10 @@ impl Launcher {
                 cx.notify();
             });
             let accent = theme.accent;
-            button(
-                theme,
-                "update",
-                tf("game.home.updateTo", &[("tag", &tag)]),
-                is_busy,
-                move |w, cx| run(&(), w, cx),
-            )
+            let title = tf("game.home.updateTo", &[("tag", &tag)]);
+            let update = button(theme, "update", title.clone(), is_busy, move |w, cx| {
+                run(&(), w, cx)
+            })
             .gap(px(8.))
             .px(px(16.))
             .rounded(px(12.))
@@ -501,7 +599,8 @@ impl Launcher {
             .text_color(accent)
             .font_weight(FontWeight::SEMIBOLD)
             .child(icon("download", 18., accent))
-            .child(t("game.home.update"))
+            .child(t("game.home.update"));
+            tooltip(update, title)
         });
 
         div()
@@ -551,7 +650,7 @@ impl Launcher {
                 .mt(px(2.))
                 .text_size(px(12.))
                 .text_color(theme.muted)
-                .child(text)
+                .child(selectable("status-text", text))
         };
 
         if pending {
@@ -704,37 +803,35 @@ impl Launcher {
         if platform.is_some()
             && active_job.as_deref() == Some(&store::prepare_job(&game.id, &console))
         {
-            let (id, console) = (game.id.clone(), console.clone());
-            let follow = cx.listener(move |this, _: &(), _, cx| {
-                this.toggle_live_log(&id, &console, cx);
+            let follow = cx.listener(|this, _: &(), _, cx| {
+                this.toggle_live_log(cx);
                 cx.notify();
             });
-            actions = actions.child(outline(
-                theme,
-                "live-log",
-                if self.follow_log {
-                    t("game.home.hideLiveLog")
-                } else {
-                    t("game.home.liveLog")
-                },
-                move |w, cx| follow(&(), w, cx),
-            ));
+            let (text, pressed) = if self.follow_log {
+                (t("game.home.hideLiveLog"), Toggled::True)
+            } else {
+                (t("game.home.liveLog"), Toggled::False)
+            };
+            actions = actions.child(
+                outline(theme, "live-log", text, move |w, cx| follow(&(), w, cx))
+                    .aria_toggled(pressed),
+            );
         }
         if installed && platform.is_some() && active_job.is_none() {
-            let log_button = |cx: &mut Context<Self>,
-                              id: &'static str,
-                              text: &'static str,
-                              kind: LogKind,
-                              shown: bool| {
-                let (game_id, console) = (game.id.clone(), console.clone());
-                let toggle = cx.listener(move |this, _: &(), _, cx| {
-                    this.toggle_log(&game_id, &console, kind, cx);
-                    cx.notify();
-                });
-                outline(theme, id, text, move |w, cx| toggle(&(), w, cx))
-                    .aria_selected(shown)
-                    .when(shown, |d| d.bg(alpha(theme.text, 0.10)))
-            };
+            let log_button =
+                |cx: &mut Context<Self>,
+                 id: &'static str,
+                 text: &'static str,
+                 kind: LogKind,
+                 shown: bool| {
+                    let (game_id, console) = (game.id.clone(), console.clone());
+                    let toggle = cx.listener(move |this, _: &(), _, cx| {
+                        this.toggle_log(&game_id, &console, kind, cx);
+                        cx.notify();
+                    });
+                    outline(theme, id, text, move |w, cx| toggle(&(), w, cx))
+                        .aria_toggled(if shown { Toggled::True } else { Toggled::False })
+                };
             let shown = |kind| self.store.log.is_some() && self.log_kind == kind;
             actions = actions.child(log_button(
                 cx,
@@ -775,6 +872,10 @@ impl Launcher {
         let failed = entry.is_some_and(|e| e.failed);
         let section = div().flex().flex_col().flex_none().child(
             div()
+                .id("updates-title")
+                .role(Role::Heading)
+                .aria_level(2)
+                .aria_label(t("game.home.latestUpdates"))
                 .pt(px(32.))
                 .mb(px(16.))
                 .text_size(px(22.))
@@ -784,7 +885,11 @@ impl Launcher {
         let empty = |text: &'static str| div().text_color(theme.muted).child(text);
         let Some(notes) = notes else {
             return section
-                .child(empty(t("game.home.releasesLoading")))
+                .child(empty(if failed {
+                    t("game.home.releasesError")
+                } else {
+                    t("game.home.releasesLoading")
+                }))
                 .into_any_element();
         };
         if notes.is_empty() {
@@ -820,11 +925,15 @@ impl Launcher {
             };
             let open = {
                 let url = url.clone();
-                cx.listener(move |this, _: &(), _, cx| this.open_link(&url, cx))
+                cx.listener(move |this, _: &(), _, _| {
+                    let _ = this.open_link(&url);
+                })
             };
             let more_link = (more > 0).then(|| {
                 let url = url.clone();
-                let open = cx.listener(move |this, _: &(), _, cx| this.open_link(&url, cx));
+                let open = cx.listener(move |this, _: &(), _, _| {
+                    let _ = this.open_link(&url);
+                });
                 let text = tf("game.home.releaseMore", &[("count", &more.to_string())]);
                 button(
                     theme,
@@ -862,6 +971,10 @@ impl Launcher {
                 )
                 .child(
                     div()
+                        .id(SharedString::from(format!("release-title-{i}")))
+                        .role(Role::Heading)
+                        .aria_level(3)
+                        .aria_label(title.clone())
                         .mt(px(4.))
                         .pr(px(if featured { 28. } else { 0. }))
                         .text_size(px(18.))
@@ -877,39 +990,44 @@ impl Launcher {
                             .mt(px(4.))
                             .text_color(theme.muted)
                             .line_height(relative(1.45))
-                            .children(
-                                entries
-                                    .into_iter()
-                                    .map(|entry| div().pl(px(16.)).truncate().child(entry)),
-                            )
+                            .children(entries.into_iter().map(|entry| {
+                                div()
+                                    .flex()
+                                    .child(div().flex_none().w(px(16.)).pl(px(4.)).child("•"))
+                                    .child(div().min_w_0().truncate().child(entry))
+                            }))
                             .children(more_link),
                     )
                 });
             if featured {
+                let label = t("game.home.openRelease");
+                // Brighter under the pointer.
+                let bright = mix(gpui_kit::white(), theme.accent, 0.12);
+                let chevron = button(theme, "open-release", label, false, move |w, cx| {
+                    open(&(), w, cx)
+                })
+                .absolute()
+                .right(px(16.))
+                .top(px(16.))
+                .size(px(32.))
+                .rounded_full()
+                .bg(theme.accent)
+                .hover(move |s| s.bg(bright))
+                .child(icon("chevron-right", 16., theme.bg));
                 card = card
                     .bg(gradient(160., theme.card_top, theme.card_bottom))
                     .border_color(theme.border_strong)
-                    .child(
-                        button(
-                            theme,
-                            "open-release",
-                            t("game.home.openRelease"),
-                            false,
-                            move |w, cx| open(&(), w, cx),
-                        )
-                        .absolute()
-                        .right(px(16.))
-                        .top(px(16.))
-                        .size(px(32.))
-                        .rounded_full()
-                        .bg(theme.accent)
-                        .hover(|s| s.opacity(0.88))
-                        .child(icon("chevron-right", 16., theme.bg)),
-                    );
+                    .child(tooltip(chevron, label));
             }
             // The newest release's card is wider than the others.
             let mut cell = card.flex_basis(px(0.));
             cell.style().flex_grow = Some(if featured { 1.4 } else { 1. });
+            cell
+        });
+        // Fewer than three releases keep the width of their column.
+        let blanks = (notes.len()..3).map(|_| {
+            let mut cell = div().flex_basis(px(0.)).min_w_0();
+            cell.style().flex_grow = Some(1.);
             cell
         });
         section
@@ -917,7 +1035,8 @@ impl Launcher {
                 div()
                     .flex()
                     .gap(px(16.))
-                    .children(cards.collect::<Vec<_>>()),
+                    .children(cards.collect::<Vec<_>>())
+                    .children(blanks),
             )
             .into_any_element()
     }

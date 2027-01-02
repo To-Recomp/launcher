@@ -1,7 +1,7 @@
 //! Starting the launcher with the system. The entry has the name the Tauri releases gave it, so
 //! one the player turned on keeps working and can still be turned off.
 
-use auto_launch::{AutoLaunch, AutoLaunchBuilder};
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
 
 const ENTRY: &str = "To Recomp Launcher";
 
@@ -22,6 +22,8 @@ fn launch() -> Result<AutoLaunch, String> {
     AutoLaunchBuilder::new()
         .set_app_name(ENTRY)
         .set_app_path(&path)
+        // The player's own entry, also when the launcher runs elevated.
+        .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
         .build()
         .map_err(|e| format!("Can't set up starting with the system: {e}"))
 }

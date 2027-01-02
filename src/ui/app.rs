@@ -11,8 +11,8 @@ use futures::StreamExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    px, App, ClipboardItem, Context, Entity, FocusHandle, ScrollHandle, SharedString, Subscription,
-    Window,
+    px, AnyWindowHandle, App, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, ScrollHandle,
+    SharedString, Subscription, Window, WindowBounds,
 };
 
 use crate::backend::Backend;
@@ -23,7 +23,7 @@ use crate::library::{InputView, ProgressEvent, ReleaseNote, RepositoryLicense};
 use crate::net::{self, Mode, Protocol, ProxySettings, ProxyView};
 use crate::platform::{autostart, tray};
 use crate::settings::saves::{self, SavesView};
-use crate::settings::{self, Location, SettingInput, SettingsView};
+use crate::settings::{self, Control, Location, SettingInput, SettingsView};
 use crate::updater;
 
 use super::images::Images;
@@ -113,6 +113,8 @@ pub struct GameSettings {
     pub load_error: Option<String>,
     pub action_error: Option<String>,
     pub saves: Option<Result<Arc<SavesView>, String>>,
+    /// The saves tab was the one last drawn: opening it again lists the saves again.
+    on_saves: bool,
 }
 
 #[derive(Default)]
@@ -129,6 +131,8 @@ pub struct LauncherPage {
     pub folders_error: Option<String>,
     pub autostart: Option<bool>,
     pub autostart_error: Option<String>,
+    /// Why the launcher could not be started again.
+    pub restart_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +171,44 @@ struct Preferences {
     show_advanced: BTreeMap<String, bool>,
 }
 
+/// A text field. It outlives the window that shows it: closing to the notification area keeps
+/// what was typed.
+struct Field {
+    /// `None` while no window shows it.
+    shown: Option<(Entity<InputState>, Subscription)>,
+    /// The text, while no window shows it.
+    typed: String,
+    /// What was last written, or read from where it is kept.
+    committed: String,
+    /// The value the field was last given; `None` makes it take the next one.
+    source: Option<String>,
+    placeholder: SharedString,
+}
+
+impl Field {
+    fn text(&self, cx: &App) -> String {
+        match &self.shown {
+            Some((state, _)) => state.read(cx).value().to_string(),
+            None => self.typed.clone(),
+        }
+    }
+}
+
+/// What may be typed in the field `key`. A value that is already longer than the limit can still
+/// be edited.
+fn accepts(key: &str, limit: usize, text: &str) -> bool {
+    if key == "proxy:port" {
+        text.len() <= 5 && text.bytes().all(|b| b.is_ascii_digit())
+    } else if key.starts_with("setting:") {
+        text.chars().count() <= limit
+    } else {
+        true
+    }
+}
+
+/// The longest text a setting's field takes.
+const TEXT_LIMIT: usize = 256;
+
 pub struct Launcher {
     pub backend: Arc<Backend>,
     pub store: Store,
@@ -180,6 +222,9 @@ pub struct Launcher {
     platform_by_game: HashMap<String, String>,
     preferences: Preferences,
     pub releases: HashMap<String, Releases>,
+    /// The repository whose releases were asked for the game's page being shown.
+    releases_asked: Option<String>,
+    /// Kept only while the About tab is shown.
     pub licenses: HashMap<String, Option<Option<RepositoryLicense>>>,
     /// The open list or menu, by id, with its highlighted entry.
     pub open: Option<(String, usize)>,
@@ -190,7 +235,7 @@ pub struct Launcher {
     pub page: LauncherPage,
     pub restart_needed: bool,
     pub updates: Updates,
-    inputs: HashMap<String, (Entity<InputState>, Subscription)>,
+    inputs: HashMap<String, Field>,
     /// The slider being dragged and its value.
     pub dragging: Option<(String, f64)>,
     /// The key-binding chip waiting for a key: action and position.
@@ -204,10 +249,14 @@ pub struct Launcher {
     pub log_scroll: ScrollHandle,
     pub preview_scroll: ScrollHandle,
     pub focus: FocusHandle,
-    /// Held by the key-binding chip while it listens.
-    pub focus_capture: FocusHandle,
+    /// Counts the settings changes asked: only the latest one's answer is shown.
+    changes: u64,
     pub tray: Option<tray::Tray>,
     tray_commands: mpsc::UnboundedSender<tray::Command>,
+    /// The window last opened, the parent of the file dialogs.
+    pub window: Option<AnyWindowHandle>,
+    /// Where that window was, to open the next one there.
+    pub window_bounds: Option<WindowBounds>,
 }
 
 /// Runs blocking work on its own thread: installs and preparations take minutes, too long for the
@@ -237,15 +286,15 @@ pub fn listener<E: 'static>(
 }
 
 /// Starts the launcher again: the AppImage the player keeps, else this program.
-pub fn relaunch(cx: &mut App) {
-    let program = std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok());
-    if let Some(program) = program {
-        if std::process::Command::new(program).spawn().is_ok() {
-            cx.quit();
-        }
-    }
+pub fn relaunch(cx: &mut App) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("Can't restart the launcher: {e}");
+    let program = match std::env::var_os("APPIMAGE") {
+        Some(appimage) => PathBuf::from(appimage),
+        None => std::env::current_exe().map_err(fail)?,
+    };
+    std::process::Command::new(program).spawn().map_err(fail)?;
+    cx.quit();
+    Ok(())
 }
 
 fn input_message(tone: Tone, key: &'static str) -> Status {
@@ -274,6 +323,7 @@ impl Launcher {
             platform_by_game: HashMap::new(),
             preferences,
             releases: HashMap::new(),
+            releases_asked: None,
             licenses: HashMap::new(),
             open: None,
             actions: HashMap::new(),
@@ -300,9 +350,11 @@ impl Launcher {
             log_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
-            focus_capture: cx.focus_handle(),
+            changes: 0,
             tray: None,
             tray_commands,
+            window: None,
+            window_bounds: None,
             backend,
         };
         launcher.refresh_library(cx);
@@ -375,16 +427,18 @@ impl Launcher {
 
     fn leave_page(&mut self) {
         self.open = None;
-        self.actions.clear();
+        // The crash banner stays on every page, with what it last said.
+        self.actions.retain(|id, _| id == "crash");
         self.listening = None;
         self.dragging = None;
         self.inputs.clear();
-        self.main_scroll.set_offset(Default::default());
     }
 
     pub fn show(&mut self, view: View, cx: &mut Context<Self>) {
         if self.view != view {
             self.leave_page();
+            // The log keeps what it shows, but is no longer re-read.
+            self.stop_following();
             // What the last choice of a file said isn't kept for the next visit.
             self.store.input_notice = None;
             self.settings = GameSettings::default();
@@ -438,13 +492,24 @@ impl Launcher {
                 let Some((game, platform)) = self.current() else {
                     return;
                 };
-                if self.view == View::Game && game.has_repository() {
-                    self.load_releases(&game.repository, cx);
+                // Asked once each time a game's page is shown, not on every frame: a failure is
+                // tried again on the next visit.
+                let shown = (self.view == View::Game && game.has_repository())
+                    .then_some(game.repository.as_str());
+                if self.releases_asked.as_deref() != shown {
+                    self.releases_asked = shown.map(str::to_string);
+                    if let Some(repository) = shown {
+                        self.load_releases(repository, cx);
+                    }
                 }
                 self.load_location(&game, platform.as_ref(), cx);
                 if self.view == View::Settings {
                     self.load_game_settings(cx);
+                }
+                if self.view == View::Settings && self.settings.tab == Some(Tab::About) {
                     self.load_license(&game.repository, cx);
+                } else {
+                    self.licenses.clear();
                 }
             }
         }
@@ -478,6 +543,9 @@ impl Launcher {
                     error: result.error,
                 });
                 this.loading = false;
+                if this.actions.contains_key("catalog-refresh") {
+                    this.done("catalog-refresh", Ok(None));
+                }
             },
         );
     }
@@ -489,6 +557,7 @@ impl Launcher {
             |this, snapshot, cx| {
                 this.store.installations = snapshot.unwrap_or_default();
                 this.location_key = None;
+                this.releases_asked = None;
                 this.check_builds(cx);
             },
         );
@@ -556,6 +625,11 @@ impl Launcher {
             return;
         }
         entry.loading = true;
+        if entry.failed {
+            // Loading again, rather than still failed.
+            entry.failed = false;
+            entry.notes = None;
+        }
         let repository = repository.to_string();
         let asked = repository.clone();
         self.work(
@@ -564,13 +638,17 @@ impl Launcher {
             move |this, result, _| {
                 if let Some(entry) = this.releases.get_mut(&repository) {
                     entry.loading = false;
-                    entry.read_at = Some(Instant::now());
-                    entry.failed = result.is_err() && entry.notes.is_none();
+                    // Only an answer is kept for a while; notes read earlier stay on a failure.
                     match result {
-                        Ok(notes) => entry.notes = Some(Arc::new(notes)),
-                        Err(_) => {
-                            entry.notes.get_or_insert_default();
+                        Ok(notes) => {
+                            entry.notes = Some(Arc::new(notes));
+                            entry.read_at = Some(Instant::now());
                         }
+                        Err(_) if entry.notes.is_none() => {
+                            entry.notes = Some(Arc::default());
+                            entry.failed = true;
+                        }
+                        Err(_) => {}
                     }
                 }
             },
@@ -588,8 +666,9 @@ impl Launcher {
             cx,
             move |backend| backend.game_license(&asked),
             move |this, license, _| {
-                this.licenses
-                    .insert(repository, Some(license.ok().flatten()));
+                if let Some(entry) = this.licenses.get_mut(&repository) {
+                    *entry = Some(license.ok().flatten());
+                }
             },
         );
     }
@@ -656,6 +735,11 @@ impl Launcher {
 
     fn set_log(&mut self, log: Option<String>) {
         self.store.log = log;
+        self.stop_following();
+    }
+
+    /// Stops re-reading the log and drops what is still being read.
+    fn stop_following(&mut self) {
         self.follow_log = false;
         self.log_follow_id += 1;
     }
@@ -713,7 +797,10 @@ impl Launcher {
             .map(clone_input)
             .collect();
         let (game, platform) = (game.clone(), platform.to_string());
-        cx.spawn_in(window, async move |this, cx| {
+        self.window = Some(window.window_handle());
+        // Not tied to the window: it goes on when the launcher is closed to the notification
+        // area.
+        cx.spawn(async move |this, cx| {
             let mut inputs = BTreeMap::new();
             for input in missing {
                 match Self::pick_input(&this, &input, cx).await {
@@ -721,8 +808,8 @@ impl Launcher {
                     None => return,
                 };
             }
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.run_preparation(game, platform, inputs, acknowledged, window, cx)
+            let _ = this.update(cx, |this, cx| {
+                this.run_preparation(game, platform, inputs, acknowledged, cx)
             });
         })
         .detach();
@@ -734,7 +821,6 @@ impl Launcher {
         platform: String,
         inputs: BTreeMap<String, PathBuf>,
         acknowledged: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let job = store::prepare_job(&game.id, &platform);
@@ -758,7 +844,7 @@ impl Launcher {
                 let _ = sender.send(result);
             },
         );
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {
                 return;
             };
@@ -792,8 +878,8 @@ impl Launcher {
             };
             let mut inputs = inputs;
             inputs.insert(input.id, path);
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.run_preparation(game, platform, inputs, acknowledged, window, cx)
+            let _ = this.update(cx, |this, cx| {
+                this.run_preparation(game, platform, inputs, acknowledged, cx)
             });
         })
         .detach();
@@ -803,9 +889,9 @@ impl Launcher {
     async fn pick_input(
         this: &gpui_kit::WeakEntity<Self>,
         input: &InputView,
-        cx: &mut gpui_kit::AsyncWindowContext,
+        cx: &mut AsyncApp,
     ) -> Option<PathBuf> {
-        let picked = Self::ask_input(input, cx).await;
+        let picked = Self::ask_input(this, input, cx).await;
         if picked.is_none() {
             let _ = this.update(cx, |this, cx| {
                 this.store.status = Some(input_message(Tone::Info, "shell.library.nothingChanged"));
@@ -815,23 +901,29 @@ impl Launcher {
         picked
     }
 
+    /// The dialog belongs to the launcher's window, when there is one.
     async fn ask_input(
+        this: &gpui_kit::WeakEntity<Self>,
         input: &InputView,
-        cx: &mut gpui_kit::AsyncWindowContext,
+        cx: &mut AsyncApp,
     ) -> Option<PathBuf> {
         let folder = input.kinds.len() == 1 && input.kinds[0] == "folder";
-        let (title, extensions) = (input.label.clone(), input.extensions.clone());
-        let dialog = cx
-            .update(|window, _| {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_title(&title)
-                    .set_parent(window);
-                if !folder && !extensions.is_empty() {
-                    dialog = dialog.add_filter(&title, &extensions);
-                }
+        let window = this.update(cx, |this, _| this.window).ok()?;
+        let plain = || {
+            let dialog = rfd::AsyncFileDialog::new().set_title(&input.label);
+            if !folder && !input.extensions.is_empty() {
+                dialog.add_filter(&input.label, &input.extensions)
+            } else {
                 dialog
+            }
+        };
+        let dialog = window
+            .and_then(|handle| {
+                handle
+                    .update(cx, |_, window, _| plain().set_parent(window))
+                    .ok()
             })
-            .ok()?;
+            .unwrap_or_else(plain);
         let picked = if folder {
             dialog.pick_folder().await
         } else {
@@ -870,38 +962,48 @@ impl Launcher {
             .cloned();
         self.store.input_notice = None;
         let (game_id, platform) = (game_id.to_string(), platform.to_string());
-        cx.spawn_in(window, async move |this, cx| {
-            let Some(path) = Self::ask_input(&input, cx).await else {
+        self.window = Some(window.window_handle());
+        cx.spawn(async move |this, cx| {
+            let Some(path) = Self::ask_input(&this, &input, cx).await else {
                 return; // the dialog was closed: nothing to say
             };
             let _ = this.update(cx, |this, cx| {
                 let picked = path.to_string_lossy().into_owned();
                 if before.as_deref() == Some(picked.as_str()) {
-                    this.store.input_notice =
-                        Some(input_message(Tone::Info, "shell.library.sameFile"));
+                    if this.shows_settings_of(&game_id) {
+                        this.store.input_notice =
+                            Some(input_message(Tone::Info, "shell.library.sameFile"));
+                    }
                     cx.notify();
                     return;
                 }
                 let input_id = input.id.clone();
+                let chosen_for = game_id.clone();
                 this.work(
                     cx,
                     move |backend| backend.set_instance_input(&game_id, &platform, &input.id, path),
                     move |this, result, cx| {
-                        this.store.input_notice = Some(match result {
-                            // The backend also knows the same file reached by another path: it
-                            // kept the one it had.
-                            Ok(view) if view.inputs.get(&input_id) == Some(&picked) => {
-                                input_message(Tone::Success, "shell.library.fileKept")
-                            }
-                            Ok(_) => input_message(Tone::Info, "shell.library.sameFile"),
-                            Err(e) => Status::new(Tone::Error, e),
-                        });
+                        if this.shows_settings_of(&chosen_for) {
+                            this.store.input_notice = Some(match result {
+                                // The backend also knows the same file reached by another path:
+                                // it kept the one it had.
+                                Ok(view) if view.inputs.get(&input_id) == Some(&picked) => {
+                                    input_message(Tone::Success, "shell.library.fileKept")
+                                }
+                                Ok(_) => input_message(Tone::Info, "shell.library.sameFile"),
+                                Err(e) => Status::new(Tone::Error, e),
+                            });
+                        }
                         this.refresh_library(cx);
                     },
                 );
             });
         })
         .detach();
+    }
+
+    fn shows_settings_of(&self, game_id: &str) -> bool {
+        self.view == View::Settings && self.game().is_some_and(|g| g.id == game_id)
     }
 
     pub fn play(&mut self, game: &Game, platform: &str, cx: &mut Context<Self>) {
@@ -1041,16 +1143,21 @@ impl Launcher {
         kind: LogKind,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.store.log.is_some() && self.log_kind == kind;
-        self.set_log(None);
-        if !shown {
-            self.log_kind = kind;
-            self.read_log(game_id, platform, kind, cx);
+        if self.store.log.is_some() && self.log_kind == kind {
+            self.set_log(None);
+            return;
         }
+        // The other log takes the box's place once read; a newly shown one starts at the top.
+        self.stop_following();
+        self.log_kind = kind;
+        self.log_scroll.set_offset(Default::default());
+        self.read_log(game_id, platform, kind, cx);
     }
 
     /// The preparation's log, re-read every second while it runs; once it ended, read a last time.
-    pub fn toggle_live_log(&mut self, game_id: &str, platform: &str, cx: &mut Context<Self>) {
+    /// What is followed is the console being shown: once it isn't preparing (the preparation
+    /// ended, or another console was picked), its log is read a last time.
+    pub fn toggle_live_log(&mut self, cx: &mut Context<Self>) {
         if self.follow_log {
             self.set_log(None);
             return;
@@ -1059,15 +1166,19 @@ impl Launcher {
         self.log_kind = LogKind::Prepare;
         self.follow_log = true;
         let id = self.log_follow_id;
-        let job = store::prepare_job(game_id, platform);
-        let (game_id, platform) = (game_id.to_string(), platform.to_string());
         cx.spawn(async move |this, cx| loop {
             let go_on = this.update(cx, |this, cx| {
                 if this.log_follow_id != id {
                     return false;
                 }
-                let running = this.store.is_running(&job);
-                this.read_log(&game_id, &platform, LogKind::Prepare, cx);
+                let Some((game, Some(platform))) = this.current() else {
+                    this.follow_log = false;
+                    return false;
+                };
+                let running = this
+                    .store
+                    .is_running(&store::prepare_job(&game.id, &platform.platform));
+                this.read_log(&game.id, &platform.platform, LogKind::Prepare, cx);
                 if !running {
                     this.follow_log = false;
                 }
@@ -1087,15 +1198,25 @@ impl Launcher {
         self.work(
             cx,
             move |backend| diagnostics::build_report(&backend.dirs, &backend.root, request),
-            move |this, file, _| this.show_diagnostic(repository, file),
+            move |this, file, _| {
+                this.show_diagnostic(repository, file);
+                // The "Report a bug" rows are busy until the file is there.
+                for row in ["report", "about-report"] {
+                    if let Some(action) = this.actions.get_mut(row) {
+                        action.busy = false;
+                    }
+                }
+            },
         );
     }
 
     fn show_diagnostic(&mut self, repository: String, file: Result<Created, String>) {
+        self.preview_scroll.set_offset(Default::default());
         self.store.diagnostic = Some(Diagnostic {
             repository,
             file,
             copied: false,
+            problem: None,
         });
     }
 
@@ -1153,20 +1274,34 @@ impl Launcher {
         diagnostics::panic::dismiss(&self.backend.dirs.log);
     }
 
-    pub fn copy(&mut self, text: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-    }
-
-    /// Opens a page of github.com in the browser; nothing else is ever opened.
-    pub fn open_link(&self, url: &str, cx: &mut Context<Self>) {
-        if url.starts_with("https://github.com/") {
-            cx.open_url(url);
+    pub fn copy(&self, text: String, cx: &mut Context<Self>) -> Result<(), String> {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        // The platform doesn't say whether it took the text: read it back.
+        match cx.read_from_clipboard().and_then(|item| item.text()) {
+            Some(copied) if copied == text => Ok(()),
+            _ => Err("Can't copy to the clipboard.".to_string()),
         }
     }
 
+    /// Opens a page of github.com in the browser; nothing else is ever opened.
+    pub fn open_link(&self, url: &str) -> Result<(), String> {
+        if !url.starts_with("https://github.com/") {
+            return Err(format!("Only pages of github.com are opened, not {url}."));
+        }
+        open::that_detached(url).map_err(|e| format!("Can't open {url}: {e}"))
+    }
+
     /// Shows a file or folder in the system's file manager.
-    pub fn reveal(&self, path: &Path, cx: &mut Context<Self>) {
+    pub fn reveal(&self, path: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        // The platform does nothing, silently, for what isn't there.
+        if !path.exists() {
+            return Err(format!(
+                "Can't open {}: there is no such file or folder.",
+                path.display()
+            ));
+        }
         cx.reveal_path(path);
+        Ok(())
     }
 
     // --- Action rows ----------------------------------------------------------------------------
@@ -1190,6 +1325,21 @@ impl Launcher {
         true
     }
 
+    /// Takes back the question of an action row the player moved away from; true if it was asked.
+    pub fn disarm(&mut self, id: &str) -> bool {
+        self.actions
+            .get_mut(id)
+            .is_some_and(|action| std::mem::take(&mut action.asking))
+    }
+
+    /// Another window took over: what waits for the next key or click is given up.
+    pub fn window_deactivated(&mut self) {
+        self.listening = None;
+        for action in self.actions.values_mut() {
+            action.asking = false;
+        }
+    }
+
     /// An action row's work ended: `Ok(None)` says nothing.
     pub fn done(&mut self, id: &str, result: Result<Option<String>, String>) {
         let action = self.actions.entry(id.to_string()).or_default();
@@ -1203,7 +1353,13 @@ impl Launcher {
     // --- Game settings --------------------------------------------------------------------------
 
     fn load_game_settings(&mut self, cx: &mut Context<Self>) {
+        let on_saves = self.settings.tab == Some(Tab::Saves);
+        let entered_saves = on_saves && !self.settings.on_saves;
+        self.settings.on_saves = on_saves;
         if self.settings.location == self.location {
+            if let (true, Some(location)) = (entered_saves, self.location.clone()) {
+                self.reload_saves(location, cx);
+            }
             return;
         }
         self.settings.location = self.location.clone();
@@ -1251,24 +1407,56 @@ impl Launcher {
         let Some(location) = self.settings.location.clone() else {
             return;
         };
+        let turn = self.begin_change();
+        show_number(&mut self.settings.view, &id, &input);
         let asked = location.clone();
+        let key = format!("setting:{id}");
         self.work(
             cx,
             move |_| settings::apply(&asked.into(), &id, input),
-            move |this, view, cx| match view {
-                Ok(view) => {
-                    this.settings.view = Some(Arc::new(view));
-                    this.settings.action_error = None;
-                    this.inputs.retain(|key, _| !key.starts_with("setting:"));
+            move |this, view, cx| {
+                if this.settings.location.as_ref() != Some(&location) {
+                    return; // the player left the page it was for
                 }
-                Err(e) => {
-                    this.settings.action_error = Some(e);
-                    // Show what is really in the file, not the value the player tried.
-                    this.inputs.retain(|key, _| !key.starts_with("setting:"));
-                    this.reload_settings(location, cx);
+                match view {
+                    Ok(view) if turn == this.changes => {
+                        this.settings.view = Some(Arc::new(view));
+                        this.settings.action_error = None;
+                    }
+                    Ok(_) => {} // a later change answers for this one
+                    Err(e) => {
+                        this.settings.action_error = Some(e);
+                        // Show what is really in the file, not the value the player tried.
+                        this.revert_input(&key);
+                        this.reload_settings(location, cx);
+                    }
                 }
             },
         );
+    }
+
+    fn begin_change(&mut self) -> u64 {
+        self.changes += 1;
+        self.changes
+    }
+
+    /// Makes the field `key` take its value again when next drawn.
+    fn revert_input(&mut self, key: &str) {
+        if let Some(field) = self.inputs.get_mut(key) {
+            field.source = None;
+        }
+    }
+
+    /// Ends a row of the saves, unless the player left the settings it was on.
+    fn done_saves(
+        &mut self,
+        location: &Location,
+        row: &str,
+        result: Result<Option<String>, String>,
+    ) {
+        if self.settings.location.as_ref() == Some(location) {
+            self.done(row, result);
+        }
     }
 
     /// Asks where to write a backup of the saves and writes it.
@@ -1291,19 +1479,20 @@ impl Launcher {
             let target = dialog.save_file().await;
             let _ = this.update(cx, |this, cx| {
                 let Some(target) = target else {
-                    this.done(&row, Ok(None));
+                    this.done_saves(&location, &row, Ok(None));
                     cx.notify();
                     return;
                 };
                 let target = target.path().to_path_buf();
+                let from = location.clone();
                 this.work(
                     cx,
-                    move |_| saves::export(&location.into(), &target),
+                    move |_| saves::export(&from.into(), &target),
                     move |this, count, _| {
                         let text = count.map(|count| {
                             Some(tf("game.saves.backedUp", &[("count", &count.to_string())]))
                         });
-                        this.done(&row, text);
+                        this.done_saves(&location, &row, text);
                     },
                 );
                 cx.notify();
@@ -1324,7 +1513,7 @@ impl Launcher {
             let source = dialog.pick_file().await;
             let _ = this.update(cx, |this, cx| {
                 let Some(source) = source else {
-                    this.done(&row, Ok(None));
+                    this.done_saves(&location, &row, Ok(None));
                     cx.notify();
                     return;
                 };
@@ -1337,7 +1526,7 @@ impl Launcher {
                         let text = count.map(|count| {
                             Some(tf("game.saves.restored", &[("count", &count.to_string())]))
                         });
-                        this.done(&row, text);
+                        this.done_saves(&location, &row, text);
                         this.reload_saves(location, cx);
                     },
                 );
@@ -1362,7 +1551,7 @@ impl Launcher {
             cx,
             move |_| saves::delete(&from.into(), folder, &name),
             move |this, result, cx| {
-                this.done(&row, result.map(|()| None));
+                this.done_saves(&location, &row, result.map(|()| None));
                 this.reload_saves(location, cx);
             },
         );
@@ -1411,6 +1600,8 @@ impl Launcher {
         input: SettingInput,
         cx: &mut Context<Self>,
     ) {
+        let turn = self.begin_change();
+        show_number(&mut self.page.view, &id, &input);
         let asked = id.clone();
         self.work(
             cx,
@@ -1424,7 +1615,9 @@ impl Launcher {
             },
             move |this, view, cx| match view {
                 Ok(view) => {
-                    this.page.view = Some(Arc::new(view));
+                    if turn == this.changes {
+                        this.page.view = Some(Arc::new(view));
+                    }
                     this.page.action_error = None;
                     match id.as_str() {
                         "updateChannel" => this.updates.found = None,
@@ -1439,7 +1632,7 @@ impl Launcher {
                                 .ok()
                                 .flatten();
                             i18n::start(chosen.as_deref());
-                            this.inputs.clear();
+                            gpui_kit::component::set_locale(i18n::locale());
                             this.sync_tray(); // its menu follows the language as well
                         }
                         _ => {}
@@ -1447,6 +1640,7 @@ impl Launcher {
                 }
                 Err(e) => {
                     this.page.action_error = Some(e);
+                    this.revert_input(&format!("setting:{id}"));
                     this.reload_launcher_settings(cx);
                 }
             },
@@ -1539,7 +1733,8 @@ impl Launcher {
         self.page.draft = proxy.settings.clone();
         self.page.proxy = Some(proxy);
         self.page.forget_password = false;
-        self.inputs.retain(|key, _| !key.starts_with("proxy:"));
+        // The other fields follow the draft; the typed password is kept nowhere.
+        self.inputs.remove("proxy:password");
     }
 
     pub fn set_proxy_mode(&mut self, mode: Mode) {
@@ -1555,7 +1750,7 @@ impl Launcher {
         let value = |name: &str| {
             self.inputs
                 .get(&format!("proxy:{name}"))
-                .map(|(state, _)| state.read(cx).value().to_string())
+                .map(|field| field.text(cx))
         };
         let mut settings = self.page.draft.clone();
         if let Some(host) = value("host") {
@@ -1600,7 +1795,11 @@ impl Launcher {
         self.work(
             cx,
             move |_| net::test_proxy(settings, password),
-            move |this, result, _| this.done(&row, result.map(Some)),
+            move |this, result, _| {
+                if this.view == View::Launcher {
+                    this.done(&row, result.map(Some));
+                }
+            },
         );
     }
 
@@ -1635,13 +1834,18 @@ impl Launcher {
                 this.updates.found = found;
                 Some(text)
             });
-            this.done(&row, text);
+            if this.view == View::Launcher {
+                this.done(&row, text);
+            }
         });
     }
 
-    /// Installs the newer release, if there is one, and restarts into it.
+    /// Installs the newer release, if there is one, and restarts into it. `row` is the settings'
+    /// row that asked; without one it is the sidebar's button, which alone shows the state.
     pub fn install_launcher_update(&mut self, row: Option<String>, cx: &mut Context<Self>) {
-        self.updates.state = UpdateState::Checking;
+        if row.is_none() {
+            self.updates.state = UpdateState::Checking;
+        }
         self.work(
             cx,
             |backend| {
@@ -1652,15 +1856,19 @@ impl Launcher {
                 Ok::<_, String>(found.is_some())
             },
             move |this, installed, cx| {
-                if let Some(row) = &row {
-                    this.done(row, installed.clone().map(|_| None));
-                }
-                match installed {
-                    Ok(true) => cx.quit(), // the new version has been started
-                    Ok(false) => this.updates.state = UpdateState::Current,
-                    Err(e) => {
-                        this.updates.failure = e;
-                        this.updates.state = UpdateState::Failed;
+                if matches!(installed, Ok(true)) {
+                    cx.quit(); // the new version has been started
+                } else if let Some(row) = &row {
+                    if this.view == View::Launcher {
+                        this.done(row, installed.map(|_| None));
+                    }
+                } else {
+                    match installed {
+                        Ok(_) => this.updates.state = UpdateState::Current,
+                        Err(e) => {
+                            this.updates.failure = e;
+                            this.updates.state = UpdateState::Failed;
+                        }
                     }
                 }
             },
@@ -1669,8 +1877,9 @@ impl Launcher {
 
     // --- Text inputs ----------------------------------------------------------------------------
 
-    /// The text field `key`, created with `value` the first time it is drawn. `commit` is told the
-    /// text when the player leaves the field or presses Enter.
+    /// The text field `key`, showing `value`: a field that exists takes it only when it differs
+    /// from what it was given last, so what is being typed stays. `commit` is told the text when
+    /// the player leaves the field or presses Enter.
     #[allow(clippy::too_many_arguments)]
     pub fn input(
         &mut self,
@@ -1682,18 +1891,46 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        if let Some((state, _)) = self.inputs.get(key) {
-            return state.clone();
+        let field = self.inputs.entry(key.to_string()).or_insert_with(|| Field {
+            shown: None,
+            typed: value.to_string(),
+            committed: value.to_string(),
+            source: Some(value.to_string()),
+            placeholder: placeholder.clone(),
+        });
+        let changed = field.source.as_deref() != Some(value);
+        if changed {
+            field.source = Some(value.to_string());
+            field.committed = value.to_string();
+            field.typed = value.to_string();
         }
-        let value = value.to_string();
+        let relabelled = field.placeholder != placeholder;
+        field.placeholder = placeholder.clone();
+        if let Some((state, _)) = &field.shown {
+            let state = state.clone();
+            if changed || relabelled {
+                state.update(cx, |state, cx| {
+                    if changed && state.value().as_ref() != value {
+                        state.set_value(value.to_string(), window, cx);
+                    }
+                    if relabelled {
+                        state.set_placeholder(placeholder, window, cx);
+                    }
+                });
+            }
+            return state;
+        }
+        let typed = field.typed.clone();
+        let name = key.to_string();
+        let limit = TEXT_LIMIT.max(typed.chars().count());
         let state = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(value.clone())
+                .default_value(typed)
                 .placeholder(placeholder)
                 .masked(masked)
+                .validate(move |text, _| accepts(&name, limit, text))
         });
         let name = key.to_string();
-        let mut committed = value;
         let subscription = cx.subscribe_in(
             &state,
             window,
@@ -1701,26 +1938,51 @@ impl Launcher {
                 if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     return;
                 }
+                let Some(field) = this.inputs.get_mut(&name) else {
+                    return;
+                };
                 let now = state.read(cx).value().to_string();
-                if now != committed {
-                    committed = now.clone();
+                if now != field.committed {
+                    field.committed = now.clone();
                     if let Some(commit) = commit {
                         commit(this, &name, now, cx);
                     }
                 }
             },
         );
-        self.inputs
-            .insert(key.to_string(), (state.clone(), subscription));
+        field.shown = Some((state.clone(), subscription));
         state
     }
 
-    /// The fields belong to a window: a new window makes its own.
-    pub fn forget_window(&mut self) {
-        self.inputs.clear();
-        self.open = None;
+    /// The fields belong to a window: a new window makes its own, with what was typed.
+    pub fn forget_window(&mut self, cx: &App) {
+        for field in self.inputs.values_mut() {
+            if let Some((state, _)) = field.shown.take() {
+                field.typed = state.read(cx).value().to_string();
+            }
+        }
         self.listening = None;
         self.dragging = None;
+    }
+}
+
+/// Shows a number as soon as it is asked for, so that the next step of a slider starts from it
+/// and not from what is still being written.
+fn show_number(view: &mut Option<Arc<SettingsView>>, id: &str, input: &SettingInput) {
+    let (Some(view), &SettingInput::Number { value }) = (view, input) else {
+        return;
+    };
+    // Only a frame being drawn holds another reference, and none is while an event runs.
+    let Some(view) = Arc::get_mut(view) else {
+        return;
+    };
+    if let Some(Control::Slider { value: shown, .. }) = view
+        .settings
+        .iter_mut()
+        .find(|s| s.id == id)
+        .map(|s| &mut s.control)
+    {
+        *shown = value;
     }
 }
 
@@ -1761,4 +2023,20 @@ pub fn busy(store: &Store, game_id: &str, platform: &str) -> Option<String> {
     ]
     .into_iter()
     .find(|job| store.is_running(job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepts;
+
+    #[test]
+    fn fields_refuse_what_they_cannot_keep() {
+        assert!(accepts("proxy:port", 256, ""));
+        assert!(accepts("proxy:port", 256, "65535"));
+        assert!(!accepts("proxy:port", 256, "80a"));
+        assert!(!accepts("proxy:port", 256, "123456"));
+        assert!(accepts("setting:name", 256, &"é".repeat(256)));
+        assert!(!accepts("setting:name", 256, &"é".repeat(257)));
+        assert!(accepts("proxy:noProxy", 256, &"a".repeat(1000)));
+    }
 }

@@ -2,27 +2,30 @@
 //! one setting is shared with the launcher's own page.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, AnyElement, Context, FontWeight, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, Role, ScrollDelta, ScrollEvent, SharedString, Window,
+    div, px, AnyElement, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, Role, ScrollDelta, ScrollEvent,
+    SharedString, Window,
 };
 
 use crate::i18n::{t, tf};
 use crate::settings::{ActionView, ChoiceStyle, Control, SettingInput, SettingView};
 
-use super::app::{commit_setting, listener, Launcher, Tab, View};
+use super::app::{commit_setting, listener, Launcher, Listener, Tab, View};
 use super::format;
 use super::keys::key_name;
 use super::model::{Game, Platform};
 use super::store::{self, Tone};
 use super::theme::{alpha, color, Theme};
 use super::widgets::{
-    button, dropdown, group, icon, pill, row, section_title, segmented, slider, toggle, Choice,
-    DropdownEvent, SliderEvent, SliderState,
+    button, dropdown, group, icon, pill, row, section_title, segmented, selectable, slider, toggle,
+    tooltip, Button, Choice, DropdownEvent, SliderEvent, SliderState,
 };
+use super::{FocusNext, FocusPrevious};
 
 fn tab_icon(tab: Tab) -> &'static str {
     match tab {
@@ -46,21 +49,6 @@ fn tab_label(tab: Tab) -> &'static str {
         Tab::Game => t("game.settings.tab.game"),
         Tab::About => t("game.settings.tab.about"),
     }
-}
-
-/// How much of the end of a path is always shown: enough for the end of the file name and its
-/// extension.
-const PATH_END: usize = 22;
-
-/// A path as its start and its end: the end never shrinks and the start is cut with an ellipsis,
-/// so the ellipsis falls in the middle.
-fn split_path(path: &str) -> (&str, &str) {
-    let cut = path
-        .char_indices()
-        .rev()
-        .nth(PATH_END - 1)
-        .map_or(0, |(i, _)| i);
-    path.split_at(cut)
 }
 
 /// A message above the page's cards, with a button that dismisses it.
@@ -95,16 +83,26 @@ pub fn error_box(
         .into_any_element()
 }
 
-/// The box around a text input.
-pub fn text_field(theme: &Theme, width: f32) -> gpui_kit::Div {
+/// The box around a text input; `focused` is whether the input has the keyboard.
+pub fn text_field(theme: &Theme, width: f32, focused: bool) -> gpui_kit::Div {
     div()
         .w(px(width))
         .py(px(2.))
         .rounded(px(8.))
         .border_1()
-        .border_color(theme.border)
+        .border_color(if focused { theme.accent } else { theme.border })
         .bg(theme.control)
         .text_size(px(13.))
+}
+
+/// [`note`] for something that went wrong, announced by screen readers.
+fn alert(theme: &Theme, id: &'static str, text: String) -> AnyElement {
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(text.clone())
+        .child(note(theme, text))
+        .into_any_element()
 }
 
 pub fn note(theme: &Theme, text: impl Into<SharedString>) -> AnyElement {
@@ -186,37 +184,62 @@ impl Launcher {
             (Some(confirm), true) => confirm.clone(),
             _ => spec.action.clone(),
         };
+        let mut run_button = pill(
+            theme,
+            SharedString::from(format!("action-{}", spec.id)),
+            text,
+            busy,
+            tinted,
+            move |w, cx| click(&(), w, cx),
+        );
+        // The question is taken back by a click elsewhere or by tabbing away.
+        if asking {
+            let id = spec.id.clone();
+            let disarm = Rc::new(cx.listener(move |this, _: &(), _, cx| {
+                if this.disarm(&id) {
+                    cx.notify();
+                }
+            }));
+            let (next, previous) = (disarm.clone(), disarm.clone());
+            run_button = run_button
+                .on_mouse_down_out(move |_, w, cx| disarm(&(), w, cx))
+                .on_action(move |_: &FocusNext, w, cx| {
+                    next(&(), w, cx);
+                    cx.propagate();
+                })
+                .on_action(move |_: &FocusPrevious, w, cx| {
+                    previous(&(), w, cx);
+                    cx.propagate();
+                });
+        }
         let control = div()
             .flex()
             .items_center()
             .gap(px(12.))
             .min_w_0()
             .when_some(spec.value, |d, value| {
+                let id = SharedString::from(format!("value-{}", spec.id));
                 d.child(
-                    div()
+                    tooltip(div().id(id), value.clone())
                         .max_w(px(320.))
-                        .truncate()
                         .text_size(px(13.))
                         .text_color(theme.muted)
-                        .child(value),
+                        .child(selectable("text", value)),
                 )
             })
             .when_some(result, |d, (message, failed)| {
                 d.child(
                     div()
+                        .id(SharedString::from(format!("result-{}", spec.id)))
+                        .role(if failed { Role::Alert } else { Role::Status })
+                        .aria_label(message.clone())
+                        .max_w(px(320.))
                         .text_size(px(13.))
-                        .text_color(if failed { theme.error } else { theme.muted })
+                        .text_color(if failed { theme.primary } else { theme.muted })
                         .child(message),
                 )
             })
-            .child(pill(
-                theme,
-                SharedString::from(format!("action-{}", spec.id)),
-                text,
-                busy,
-                tinted,
-                move |w, cx| click(&(), w, cx),
-            ));
+            .child(run_button);
         row(theme, first, spec.label, spec.help, control)
     }
 
@@ -278,6 +301,7 @@ impl Launcher {
                             disabled,
                             move |index, w, cx| set(&index, w, cx),
                         )
+                        .aria_label(label.clone())
                         .into_any_element()
                     }
                     ChoiceStyle::Dropdown => {
@@ -328,6 +352,7 @@ impl Launcher {
                             open,
                             disabled,
                             window,
+                            cx,
                             move |e, w, cx| event(&e, w, cx),
                         )
                         .into_any_element()
@@ -377,8 +402,9 @@ impl Launcher {
                             step: *step,
                             value: shown,
                         },
-                        dragged.is_some(),
                         disabled,
+                        window,
+                        cx,
                         move |e, w, cx| event(&e, w, cx),
                     ))
                     .child(
@@ -401,7 +427,8 @@ impl Launcher {
                     window,
                     cx,
                 );
-                text_field(theme, 216.)
+                let focused = state.focus_handle(cx).is_focused(window);
+                text_field(theme, 216., focused)
                     .child(
                         Input::new(&state)
                             .appearance(false)
@@ -455,7 +482,8 @@ impl Launcher {
         cx.notify();
     }
 
-    /// The chip that takes the next key, mouse button or wheel step.
+    /// The chip that takes the next key, mouse button or wheel step. It holds the focus of the
+    /// chip it stands for, so the keyboard stays there once the key is taken.
     #[allow(clippy::too_many_arguments)]
     fn listening_chip(
         &mut self,
@@ -463,12 +491,21 @@ impl Launcher {
         setting: &str,
         action: &ActionView,
         index: usize,
+        focus: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.focus_capture.is_focused(window) {
-            self.focus_capture.focus(window, cx);
+        if !focus.is_focused(window) {
+            focus.focus(window, cx);
         }
+        // Caps Lock reports its state, not its press: a change of it is the press.
+        let caps = *window
+            .use_keyed_state(
+                SharedString::from(format!("{setting}-{}-{index}-caps", action.key)),
+                cx,
+                |window, _| window.capslock().on,
+            )
+            .read(cx);
         type Target = (String, String, Vec<String>, usize);
         let target: Target = (
             setting.to_string(),
@@ -492,7 +529,9 @@ impl Launcher {
             .id("listening")
             .role(Role::Button)
             .aria_label(tf("game.keys.pressFor", &[("action", &action.label)]))
-            .track_focus(&self.focus_capture)
+            // Keeps Tab from moving the focus: it is a key to bind.
+            .key_context("KeyCapture")
+            .track_focus(focus)
             .flex_none()
             .px(px(12.))
             .py(px(5.))
@@ -512,17 +551,20 @@ impl Launcher {
             })
             .on_modifiers_changed(move |e: &ModifiersChangedEvent, window, cx| {
                 let name = if e.modifiers.shift {
-                    "Shift"
+                    Some("Shift")
                 } else if e.modifiers.control {
-                    "Ctrl"
+                    Some("Ctrl")
                 } else if e.modifiers.alt {
-                    "Alt"
-                } else if e.capslock.on {
-                    "Caps Lock"
+                    Some("Alt")
+                } else if e.modifiers.platform {
+                    // Super can't be bound: it ends the listening.
+                    None
+                } else if e.capslock.on != caps {
+                    Some("Caps Lock")
                 } else {
                     return;
                 };
-                modifiers(&Some(name.to_string()), window, cx);
+                modifiers(&name.map(str::to_string), window, cx);
             })
             .on_any_mouse_down(move |e: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -567,15 +609,17 @@ impl Launcher {
     ) -> gpui_kit::Div {
         let mut list = div().flex().flex_col().gap(px(8.)).min_w(px(320.));
         for action in actions {
+            // Two settings may share an action's name.
+            let owner = format!("{setting}/{}", action.key);
             let listening = self
                 .listening
                 .as_ref()
-                .filter(|(a, _)| *a == action.key)
+                .filter(|(a, _)| *a == owner)
                 .map(|(_, i)| *i);
             let listen = |cx: &mut Context<Self>, index: usize| {
-                let key = action.key.clone();
+                let owner = owner.clone();
                 listener(cx, move |this, _: &(), _, cx| {
-                    this.listening = Some((key.clone(), index));
+                    this.listening = Some((owner.clone(), index));
                     cx.notify();
                 })
             };
@@ -589,17 +633,57 @@ impl Launcher {
                     this.change(setting.clone(), input, cx);
                 })
             };
-            let chip = |id: String, label: String| {
-                button(theme, SharedString::from(id), label, disabled, |_, _| {})
+            // The focus of the chip at `index`, shared with the chip that listens there.
+            let slot = |index: usize, window: &mut Window, cx: &mut Context<Self>| {
+                window
+                    .use_keyed_state(
+                        SharedString::from(format!("{setting}-{}-{index}-focus", action.key)),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone()
+                    .tab_stop(!disabled)
+                    .tab_index(0)
+            };
+            // A disabled row is dimmed as a whole.
+            let chip = |id: String, label: String, run: Listener<()>| -> Button {
+                button(
+                    theme,
+                    SharedString::from(id),
+                    label,
+                    disabled,
+                    move |w, cx| run(&(), w, cx),
+                )
+                .opacity(1.)
+                .py(px(5.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.control)
+                .text_size(px(12.))
             };
             let mut chips = div().flex().items_center().gap(px(8.));
             for (index, key) in action.keys.iter().enumerate() {
-                if listening == Some(index) {
-                    chips =
-                        chips.child(self.listening_chip(theme, setting, action, index, window, cx));
-                    continue;
-                }
-                let start = listen(cx, index);
+                let focus = slot(index, window, cx);
+                let main = if listening == Some(index) {
+                    self.listening_chip(theme, setting, action, index, &focus, window, cx)
+                } else {
+                    let start = listen(cx, index);
+                    chip(
+                        format!("{setting}-{}-{index}", action.key),
+                        tf(
+                            "game.keys.binding",
+                            &[("action", &action.label), ("key", key)],
+                        ),
+                        start,
+                    )
+                    .track_focus(&focus)
+                    .px(px(12.))
+                    .rounded_l(px(999.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(key.clone())
+                    .into_any_element()
+                };
                 let rest: Vec<String> = action
                     .keys
                     .iter()
@@ -609,82 +693,42 @@ impl Launcher {
                     .collect();
                 let remove = set(cx, rest);
                 chips = chips.child(
-                    div()
-                        .flex()
-                        .child(
-                            button(
-                                theme,
-                                SharedString::from(format!("{setting}-{}-{index}", action.key)),
-                                tf(
-                                    "game.keys.binding",
-                                    &[("action", &action.label), ("key", key)],
-                                ),
-                                disabled,
-                                move |w, cx| start(&(), w, cx),
-                            )
-                            .px(px(12.))
-                            .py(px(5.))
-                            .rounded_l(px(999.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.control)
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(key.clone()),
+                    div().flex().child(main).child(
+                        chip(
+                            format!("{setting}-{}-{index}-remove", action.key),
+                            tf(
+                                "game.keys.remove",
+                                &[("key", key), ("action", &action.label)],
+                            ),
+                            remove,
                         )
-                        .child(
-                            button(
-                                theme,
-                                SharedString::from(format!(
-                                    "{setting}-{}-{index}-remove",
-                                    action.key
-                                )),
-                                tf(
-                                    "game.keys.remove",
-                                    &[("key", key), ("action", &action.label)],
-                                ),
-                                disabled,
-                                move |w, cx| remove(&(), w, cx),
-                            )
-                            .px(px(8.))
-                            .py(px(5.))
-                            .rounded_r(px(999.))
-                            .border_1()
-                            .border_l_0()
-                            .border_color(theme.border)
-                            .bg(theme.control)
-                            .text_size(px(12.))
-                            .text_color(theme.muted)
-                            .child("×"),
-                        ),
+                        .px(px(8.))
+                        .rounded_r(px(999.))
+                        .border_l_0()
+                        .text_color(theme.muted)
+                        .child("×"),
+                    ),
                 );
             }
-            if action.keys.len() < max {
-                if listening == Some(action.keys.len()) {
-                    chips = chips.child(self.listening_chip(
-                        theme,
-                        setting,
-                        action,
-                        action.keys.len(),
-                        window,
-                        cx,
-                    ));
-                } else {
-                    let start = listen(cx, action.keys.len());
+            let end = action.keys.len();
+            if end < max {
+                let focus = slot(end, window, cx);
+                if listening == Some(end) {
                     chips = chips.child(
-                        button(
-                            theme,
-                            SharedString::from(format!("{setting}-{}-add", action.key)),
+                        self.listening_chip(theme, setting, action, end, &focus, window, cx),
+                    );
+                } else {
+                    let start = listen(cx, end);
+                    chips = chips.child(
+                        chip(
+                            format!("{setting}-{}-add", action.key),
                             tf("game.keys.add", &[("action", &action.label)]),
-                            disabled,
-                            move |w, cx| start(&(), w, cx),
+                            start,
                         )
+                        .track_focus(&focus)
                         .size(px(28.))
+                        .py_0()
                         .rounded_full()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.control)
-                        .text_size(px(12.))
                         .child("+"),
                     );
                 }
@@ -695,15 +739,10 @@ impl Launcher {
                     chip(
                         format!("{setting}-{}-reset", action.key),
                         t("game.keys.reset").to_string(),
+                        reset,
                     )
-                    .on_click(move |_, w, cx| reset(&(), w, cx))
                     .px(px(10.))
-                    .py(px(5.))
                     .rounded_full()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.control)
-                    .text_size(px(12.))
                     .text_color(theme.accent)
                     .child(t("game.keys.reset")),
                 );
@@ -781,6 +820,10 @@ impl Launcher {
             )
             .role(Role::Tab)
             .aria_selected(active)
+            .when(!enabled(name), |d| d.opacity(0.6))
+            .when(enabled(name) && !active, |d| {
+                d.hover(move |s| s.text_color(text))
+            })
             .flex_auto()
             .gap(px(8.))
             .px(px(10.))
@@ -799,6 +842,7 @@ impl Launcher {
             .child(tab_label(name))
         });
 
+        let accent = theme.accent;
         let mut page = div()
             .flex()
             .flex_col()
@@ -815,6 +859,7 @@ impl Launcher {
                     .gap(px(4.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted)
+                    .hover(move |s| s.text_color(accent))
                     .child("‹")
                     .child(t("game.settings.back")),
                 ),
@@ -871,7 +916,7 @@ impl Launcher {
                 tf("game.settings.installFirst", &[("game", &game.name)]),
             ));
         } else if let Some(error) = self.settings.load_error.clone() {
-            page = page.child(note(theme, error));
+            page = page.child(alert(theme, "load-error", error));
         } else if let Some(view) = view {
             let show_advanced = self.show_advanced(&game.id);
             let in_tab: Vec<&SettingView> =
@@ -960,20 +1005,10 @@ impl Launcher {
 
         let mut card = group(theme, theme.group);
         for (i, (input, label, path)) in files.into_iter().enumerate() {
-            let path_text = match &path {
-                Some(path) => {
-                    let (head, tail) = split_path(path);
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().min_w_0().truncate().child(head.to_string()))
-                        .child(div().flex_none().child(tail.to_string()))
-                }
-                None => div()
-                    .flex_1()
-                    .italic()
-                    .child(t("game.settings.files.notChosen")),
+            let path_box = div().id(SharedString::from(format!("file-path-{i}")));
+            let path_text = match path {
+                Some(path) => tooltip(path_box, path.clone()).child(selectable("text", path)),
+                None => path_box.italic().child(t("game.settings.files.notChosen")),
             };
             let (game_id, console) = (game.id.clone(), console.to_string());
             let change = cx.listener(move |this, _: &(), window, cx| {
@@ -998,22 +1033,33 @@ impl Launcher {
                     )
                     .child(
                         path_text
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(13.))
-                            .text_color(theme.muted)
-                            .whitespace_nowrap(),
+                            .text_color(theme.muted),
                     )
-                    .child(pill(
-                        theme,
-                        SharedString::from(format!("change-{i}")),
-                        t("game.settings.files.changeButton"),
-                        busy,
-                        true,
-                        move |w, cx| change(&(), w, cx),
+                    .child(tooltip(
+                        pill(
+                            theme,
+                            SharedString::from(format!("change-{i}")),
+                            t("game.settings.files.changeButton"),
+                            busy,
+                            true,
+                            move |w, cx| change(&(), w, cx),
+                        )
+                        .aria_label(tf("game.settings.files.change", &[("file", &label)])),
+                        t("game.settings.files.help"),
                     )),
             );
         }
         let notice = self.store.input_notice.clone().map(|notice| {
             div()
+                .id("input-notice")
+                .role(match notice.tone {
+                    Tone::Error => Role::Alert,
+                    _ => Role::Status,
+                })
+                .aria_label(notice.text.clone())
                 .mt(px(8.))
                 .ml(px(16.))
                 .text_size(px(12.))
@@ -1041,7 +1087,7 @@ impl Launcher {
         let mut section = div().flex().flex_col();
         let saves = match &self.settings.saves {
             None => return section.child(note(theme, t("game.settings.loading"))),
-            Some(Err(error)) => return section.child(note(theme, error.clone())),
+            Some(Err(error)) => return section.child(alert(theme, "saves-error", error.clone())),
             Some(Ok(saves)) => saves.clone(),
         };
         let game_id = game.id.clone();
@@ -1096,15 +1142,19 @@ impl Launcher {
                 .value(folder.path.clone()),
                 cx,
                 move |this, row, _, cx| {
-                    this.reveal(&shown, cx);
-                    this.done(&row, Ok(None));
+                    let opened = this.reveal(&shown, cx);
+                    this.done(&row, opened.map(|()| None));
                 },
             );
             let mut card = group(theme, theme.group).child(location);
             for file in &folder.files {
                 let details = match file.modified {
-                    Some(at) => format!("{} · {}", format::size(file.size), format::file_time(at)),
-                    None => format::size(file.size),
+                    Some(at) => format!(
+                        "{} · {}",
+                        format::save_size(file.size),
+                        format::file_time(at)
+                    ),
+                    None => format::save_size(file.size),
                 };
                 let name = file.name.clone();
                 card = card.child(
@@ -1228,8 +1278,8 @@ impl Launcher {
                     ActionRow::new(id, label, t("game.about.open")).value(path),
                     cx,
                     move |this, row, _, cx| {
-                        this.reveal(Path::new(&target), cx);
-                        this.done(&row, Ok(None));
+                        let opened = this.reveal(Path::new(&target), cx);
+                        this.done(&row, opened.map(|()| None));
                     },
                 ));
             }
@@ -1247,9 +1297,8 @@ impl Launcher {
                 )
                 .help(t("game.about.reportHelp")),
                 cx,
-                move |this, row, _, cx| {
+                move |this, _, _, cx| {
                     this.report_game_bug(&game, console.as_deref(), cx);
-                    this.done(&row, Ok(None));
                 },
             ),
         );
@@ -1275,26 +1324,10 @@ impl Launcher {
             tinted,
             ActionRow::new(id, label, action).value(value),
             cx,
-            move |this, row, _, cx| {
-                this.open_link(&url, cx);
-                this.done(&row, Ok(None));
+            move |this, row, _, _| {
+                let opened = this.open_link(&url);
+                this.done(&row, opened.map(|()| None));
             },
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_path;
-
-    #[test]
-    fn a_long_path_keeps_its_end() {
-        let (head, tail) = split_path("/very/long/folder/of/discs/Tales é.iso");
-        assert_eq!(tail.chars().count(), 22);
-        assert_eq!(
-            format!("{head}{tail}"),
-            "/very/long/folder/of/discs/Tales é.iso"
-        );
-        assert_eq!(split_path("a.iso"), ("", "a.iso"));
     }
 }

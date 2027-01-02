@@ -52,6 +52,8 @@ pub struct Diagnostic {
     pub repository: String,
     pub file: Result<Created, String>,
     pub copied: bool,
+    /// Why copying or opening, last asked from the dialog, failed.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

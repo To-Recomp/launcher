@@ -20,24 +20,46 @@ pub fn slider_value(format: Option<&str>, value: f64) -> String {
     }
 }
 
-/// "812 B", "3.4 KB", "1.2 MB", with the interface language's decimal mark.
+/// "812 B", "3.4 KB", "1.2 MB", in the interface language's number format.
 pub fn size(bytes: u64) -> String {
+    let french = locale() == "fr";
     let number = |value: f64| {
         let text = format!("{value:.1}");
         let text = text.strip_suffix(".0").unwrap_or(&text);
-        if locale() == "fr" {
-            text.replace('.', ",")
-        } else {
-            text.to_string()
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let mut out = String::with_capacity(text.len() + 4);
+        for (i, digit) in whole.chars().enumerate() {
+            if i > 0 && (whole.len() - i) % 3 == 0 {
+                out.push(if french { '\u{202f}' } else { ',' });
+            }
+            out.push(digit);
         }
+        if !fraction.is_empty() {
+            out.push(if french { ',' } else { '.' });
+            out.push_str(fraction);
+        }
+        out
     };
+    let (value, unit) = scaled(bytes);
+    format!("{} {unit}", number(value))
+}
+
+/// The size of a save file, as it is listed: "812 B", "2.0 KB", "1.2 MB".
+pub fn save_size(bytes: u64) -> String {
+    match scaled(bytes) {
+        (value, unit @ "B") => format!("{value} {unit}"),
+        (value, unit) => format!("{value:.1} {unit}"),
+    }
+}
+
+fn scaled(bytes: u64) -> (f64, &'static str) {
     let bytes = bytes as f64;
     if bytes < 1024.0 {
-        format!("{} B", number(bytes))
+        (bytes, "B")
     } else if bytes < 1024.0 * 1024.0 {
-        format!("{} KB", number(bytes / 1024.0))
+        (bytes / 1024.0, "KB")
     } else {
-        format!("{} MB", number(bytes / (1024.0 * 1024.0)))
+        (bytes / (1024.0 * 1024.0), "MB")
     }
 }
 
@@ -105,33 +127,27 @@ pub fn clock(at: DateTime<Local>) -> String {
     }
 }
 
-/// `text` without the first `[label](target)` and `![alt](source)` markup: a link keeps its label,
-/// an image goes.
-fn without_links(text: &str) -> String {
+/// `text` without the markup that starts with `open`, "![" or "[", and goes on as `…](target)`:
+/// a link keeps its label, an image goes.
+fn without_markup(text: &str, open: &str, keep_label: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        let image = rest[..open].ends_with('!');
-        let parsed = rest[open + 1..].find(']').and_then(|close| {
-            let after = &rest[open + 1 + close + 1..];
-            let target = after.strip_prefix('(')?;
-            let end = target.find(')')?;
-            Some((&rest[open + 1..open + 1 + close], &target[end + 1..]))
-        });
+    while let Some(at) = rest.find(open) {
+        let parsed = rest[at + open.len()..]
+            .split_once(']')
+            .and_then(|(label, after)| {
+                let (_, after) = after.strip_prefix('(')?.split_once(')')?;
+                Some((label, after))
+            });
         match parsed {
             Some((label, after)) => {
-                if image {
-                    out.push_str(&rest[..open - 1]);
-                    out.push(' ');
-                } else {
-                    out.push_str(&rest[..open]);
-                    out.push_str(label);
-                }
+                out.push_str(&rest[..at]);
+                out.push_str(if keep_label { label } else { " " });
                 rest = after;
             }
             None => {
-                out.push_str(&rest[..open + 1]);
-                rest = &rest[open + 1..];
+                out.push_str(&rest[..at + 1]);
+                rest = &rest[at + 1..];
             }
         }
     }
@@ -159,7 +175,7 @@ fn entry(line: &str) -> String {
     let mut i = 0;
     while i < words.len() {
         // "by @user in https://…/pull/1"
-        if words[i] == "by"
+        if words[i].eq_ignore_ascii_case("by")
             && words.get(i + 1).is_some_and(|w| w.starts_with('@'))
             && words.get(i + 2) == Some(&"in")
             && words.get(i + 3).is_some_and(|w| w.starts_with("http"))
@@ -167,8 +183,15 @@ fn entry(line: &str) -> String {
             i += 4;
             continue;
         }
-        if !words[i].starts_with("http://") && !words[i].starts_with("https://") {
-            kept.push(words[i]);
+        // A URL goes with what follows it in the word; what precedes it stays.
+        let word = words[i];
+        let url = ["http://", "https://"]
+            .iter()
+            .filter_map(|scheme| word.find(scheme))
+            .min();
+        let word = &word[..url.unwrap_or(word.len())];
+        if !word.is_empty() {
+            kept.push(word);
         }
         i += 1;
     }
@@ -182,9 +205,21 @@ fn entry(line: &str) -> String {
 /// more there are. Headings, code blocks, links, URLs and what GitHub generates around the entries
 /// are left out.
 pub fn release_entries(body: &str, max: usize) -> (Vec<String>, usize) {
-    // Text between fences is code.
-    let prose: String = body.split("```").step_by(2).collect::<Vec<_>>().join("\n");
-    let mut all: Vec<String> = without_links(&prose)
+    // Text between a pair of fences is code; a fence left open hides nothing.
+    let parts: Vec<&str> = body.split("```").collect();
+    let mut prose = String::with_capacity(body.len());
+    for (i, part) in parts.iter().enumerate() {
+        if i % 2 == 0 {
+            prose.push('\n');
+            prose.push_str(part);
+        } else if i + 1 == parts.len() {
+            prose.push_str("```");
+            prose.push_str(part);
+        }
+    }
+    // Images first: a badge is an image inside a link.
+    let prose = without_markup(&without_markup(&prose, "![", false), "[", true);
+    let mut all: Vec<String> = prose
         .lines()
         .filter(|line| {
             let heading = line.trim_start().trim_start_matches('#');
@@ -236,6 +271,23 @@ mod tests {
             )
         );
         assert_eq!(release_entries("", 2), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn release_notes_drop_wrapped_urls_and_badges_but_not_an_open_fence() {
+        let body = "- fixed (https://a.test/x) see:https://a.test/y\n\
+            - [![ci](https://a.test/badge)](https://a.test/run) green\n\
+            - before\n```\n- after\n";
+        assert_eq!(
+            release_entries(body, 9).0,
+            ["fixed ( see:", "green", "before", "after"]
+        );
+    }
+
+    #[test]
+    fn a_save_size_always_has_its_decimal() {
+        assert_eq!(save_size(1023), "1023 B");
+        assert_eq!(save_size(2048), "2.0 KB");
     }
 
     #[test]

@@ -4,18 +4,18 @@ use std::path::Path;
 
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, Context, FontWeight, Role, SharedString, Window};
+use gpui_kit::{div, px, AnyElement, Context, Focusable, FontWeight, Role, SharedString, Window};
 
 use crate::diagnostics;
 use crate::i18n::{self, t, tf};
 use crate::net::{Mode, Protocol};
 use crate::settings::{Control, SettingView};
 
-use super::app::{relaunch, Launcher, LAUNCHER_REPOSITORY, LAUNCHER_VERSION};
+use super::app::{relaunch, Launcher, View, LAUNCHER_REPOSITORY, LAUNCHER_VERSION};
 use super::format;
 use super::game_settings::{error_box, note, text_field, ActionRow};
 use super::theme::Theme;
-use super::widgets::{group, pill, row, section_title, segmented, toggle};
+use super::widgets::{group, pill, row, section_title, segmented, selectable, toggle, tooltip};
 
 /// What the launcher is built with; the complete list is `Cargo.lock`.
 const CREDITS: [(&str, &str, &str); 7] = [
@@ -125,6 +125,8 @@ impl Launcher {
         );
         let error = self.page.autostart_error.clone().map(|error| {
             div()
+                .id("autostart-error")
+                .role(Role::Alert)
                 .px(px(16.))
                 .py(px(8.))
                 .text_color(theme.error)
@@ -166,21 +168,23 @@ impl Launcher {
             .items_center()
             .gap(px(12.))
             .min_w_0()
-            .child(
-                div()
+            .child({
+                let value = div()
+                    .id("games-folder")
                     .text_size(px(13.))
-                    .text_color(theme.muted)
-                    .whitespace_nowrap()
-                    .map(|d| match &configured {
-                        // A long path keeps its end visible.
-                        Some(path) => d
+                    .text_color(theme.muted);
+                match configured.clone() {
+                    // Selectable text must not be shortened: a long path wraps.
+                    Some(path) => tooltip(
+                        value
+                            .min_w_0()
                             .max_w(px(320.))
-                            .overflow_hidden()
-                            .text_ellipsis_start()
-                            .child(path.clone()),
-                        None => d.flex_none().child(t("launcher.folders.default")),
-                    }),
-            )
+                            .child(selectable("games-folder-path", path.clone())),
+                        path,
+                    ),
+                    None => value.flex_none().child(t("launcher.folders.default")),
+                }
+            })
             .child(pill(
                 theme,
                 "choose-folder",
@@ -216,12 +220,14 @@ impl Launcher {
                         .pb(px(12.))
                         .text_size(px(12.))
                         .text_color(theme.muted)
-                        .child(text),
+                        .child(selectable("games-folder-in-use", text)),
                 )
             })
             .when_some(self.page.folders_error.clone(), |d, error| {
                 d.child(
                     div()
+                        .id("folders-error")
+                        .role(Role::Alert)
                         .px(px(16.))
                         .pb(px(12.))
                         .text_color(theme.error)
@@ -314,10 +320,8 @@ impl Launcher {
             .help(help)
             .value(described),
             cx,
-            |this, row, _, cx| {
-                this.load_catalog(cx);
-                this.done(&row, Ok(None));
-            },
+            // The row stays busy until the refresh ends: `load_catalog` ends it.
+            |this, _, _, cx| this.load_catalog(cx),
         )
     }
 
@@ -346,7 +350,9 @@ impl Launcher {
             window,
             cx,
         );
-        text_field(&theme, width)
+        let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        // The input draws no ring of its own without its appearance: the box does.
+        text_field(&theme, width, focused)
             .when(disabled, |d| d.opacity(0.5))
             .child(
                 Input::new(&state)
@@ -373,7 +379,14 @@ impl Launcher {
         let Some(saved) = self.page.proxy.as_ref() else {
             let section = if first { section } else { section.child(card) };
             return section.when_some(self.page.proxy_notice.clone(), |d, (text, _)| {
-                d.child(note(theme, text))
+                d.child(
+                    div()
+                        .id("proxy-load-error")
+                        .role(Role::Alert)
+                        .mt(px(24.))
+                        .text_color(theme.error)
+                        .child(text),
+                )
             });
         };
         let has_password = saved.has_password;
@@ -568,6 +581,8 @@ impl Launcher {
         });
         let notice = self.page.proxy_notice.clone().map(|(text, failed)| {
             div()
+                .id("proxy-notice")
+                .role(if failed { Role::Alert } else { Role::Status })
                 .max_w(px(420.))
                 .text_size(px(13.))
                 .text_color(if failed { theme.error } else { theme.muted })
@@ -646,10 +661,8 @@ impl Launcher {
                 )
                 .help(t("launcher.about.problemHelp")),
                 cx,
-                |this, row, _, cx| {
-                    this.report_bug(cx);
-                    this.done(&row, Ok(None));
-                },
+                // The row stays busy until the file is built: `report_bug` ends it.
+                |this, _, _, cx| this.report_bug(cx),
             ),
         );
         card = card.child(
@@ -665,11 +678,9 @@ impl Launcher {
                 .help(t("launcher.diagnostics.folderHelp")),
                 cx,
                 |this, row, _, cx| {
-                    let folder = diagnostics::diagnostics_folder(&this.backend.dirs);
-                    if let Ok(folder) = &folder {
-                        this.reveal(Path::new(folder), cx);
-                    }
-                    this.done(&row, folder.map(|_| None));
+                    let opened = diagnostics::diagnostics_folder(&this.backend.dirs)
+                        .and_then(|folder| this.reveal(Path::new(&folder), cx));
+                    this.done(&row, opened.map(|()| None));
                 },
             ),
         );
@@ -702,7 +713,9 @@ impl Launcher {
                                     &[("count", &count.to_string()), ("size", &size)],
                                 ),
                             };
-                            this.done(&row, Ok(Some(text)));
+                            if this.view == View::Launcher {
+                                this.done(&row, Ok(Some(text)));
+                            }
                         },
                     );
                 },
@@ -739,7 +752,14 @@ impl Launcher {
         );
 
         if self.restart_needed {
-            let restart = cx.listener(|_, _: &(), _, cx| relaunch(cx));
+            let restart = cx.listener(|this, _: &(), _, cx| {
+                this.page.restart_failure = relaunch(cx).err();
+                cx.notify();
+            });
+            let message: SharedString = match &self.page.restart_failure {
+                Some(failure) => failure.clone().into(),
+                None => t("launcher.restart.message").into(),
+            };
             page = page.child(
                 div()
                     .id("restart")
@@ -755,7 +775,7 @@ impl Launcher {
                     .border_color(theme.border_strong)
                     .rounded(px(12.))
                     .bg(theme.surface_alt)
-                    .child(t("launcher.restart.message"))
+                    .child(div().min_w_0().child(message))
                     .child(
                         pill(
                             theme,
@@ -782,7 +802,12 @@ impl Launcher {
             ));
         }
         if let Some(error) = self.page.load_error.clone() {
-            page = page.child(note(theme, error));
+            page = page.child(
+                div()
+                    .id("load-error")
+                    .role(Role::Alert)
+                    .child(note(theme, error)),
+            );
         } else if self.page.view.is_none() {
             page = page.child(note(theme, t("launcher.settings.loading")));
         }

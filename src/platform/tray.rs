@@ -112,7 +112,12 @@ mod imp {
                 },
                 commands,
             };
-            item.spawn().map(Icon).map_err(|e| e.to_string())
+            // A panel may start after the launcher (or never, as on GNOME without its
+            // extension): the icon appears once one does.
+            item.assume_sni_available(true)
+                .spawn()
+                .map(Icon)
+                .map_err(|e| e.to_string())
         }
     }
 

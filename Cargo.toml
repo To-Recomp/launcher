@@ -12,7 +12,7 @@ name = "to_recomp_launcher_lib"
 [features]
 # Self-update; only the release workflow enables it, because it needs the maintainer's
 # signing public key in UPDATER_PUBKEY (see docs/releasing.md).
-updater = ["dep:base64", "dep:minisign-verify", "dep:semver"]
+updater = ["dep:base64", "dep:minisign-verify", "dep:semver", "ureq/platform-verifier"]
 
 [dependencies]
 auto-launch = "0.6"
@@ -26,6 +26,8 @@ gpui-kit = { version = "1.1", default-features = false, features = ["gpui-pre", 
 image = { version = "0.25", default-features = false, features = ["png"] }
 jsonschema = { version = "0.68.0", default-features = false }
 minisign-verify = { version = "0.2", optional = true }
+# Opens links and says when it can't. ShellExecute on Windows rather than `cmd /c start`.
+open = { version = "5", features = ["shellexecute-on-windows"] }
 regex = "1.12"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 semver = { version = "1", optional = true }
