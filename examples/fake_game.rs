@@ -6,6 +6,10 @@
 //!                                       from D/extracted.bin. A disc containing FAIL makes it
 //!                                       fail, HANG makes it never end; NOTES makes it
 //!                                       print two `warn` lines and a `release` line, then wait.
+//!                                       With --cancel-file F it stops when F appears, recording
+//!                                       D/stopped-cleanly.
+//!   --check --data D                    exits with the number in D/check-exit (0 without it),
+//!                                       counting its runs in D/checks.txt
 //!   --play --data D [--exit N]          records its arguments and environment in D/played.txt
 
 use std::fs;
@@ -27,7 +31,21 @@ fn main() {
     let data = PathBuf::from(value("--data").expect("--data"));
     fs::create_dir_all(&data).unwrap();
 
-    if has("--prepare") {
+    if has("--check") {
+        let mut runs = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(data.join("checks.txt"))
+            .unwrap();
+        writeln!(runs, "{}", args.join(" ")).unwrap();
+        let code = fs::read_to_string(data.join("check-exit")).unwrap_or_default();
+        exit(code.trim().parse().unwrap_or(0));
+    } else if has("--prepare") {
+        let cancel_file = value("--cancel-file").map(PathBuf::from);
+        if cancel_file.as_ref().is_some_and(|f| f.exists()) {
+            eprintln!("the cancel file already exists");
+            exit(2);
+        }
         println!("progress 0.1 Reading the discs");
         let discs: Vec<&str> = args
             .iter()
@@ -67,7 +85,11 @@ fn main() {
         if content.contains("HANG") {
             println!("progress 0.2 Working");
             loop {
-                thread::sleep(Duration::from_millis(100));
+                if cancel_file.as_ref().is_some_and(|f| f.exists()) {
+                    fs::write(data.join("stopped-cleanly"), "").unwrap();
+                    exit(130);
+                }
+                thread::sleep(Duration::from_millis(20));
             }
         }
         fs::write(data.join("extracted.bin"), &content).unwrap();

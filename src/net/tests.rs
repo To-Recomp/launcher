@@ -208,8 +208,23 @@ fn a_request_goes_through_the_proxy_with_the_login_and_skips_it_for_an_excluded_
 
     assert!(ok.contains("200"), "{ok}");
     let head = heads.lock().unwrap()[0].clone();
-    assert!(head.starts_with("CONNECT example.test:80"), "{head}");
+    // Plain HTTP is forwarded, not tunnelled.
+    assert!(head.starts_with("GET http://example.test/zen "), "{head}");
     // "yuri:hunter2" in base64
+    assert!(head.contains("Basic eXVyaTpodW50ZXIy"), "{head}");
+
+    // HTTPS, what the launcher really requests, still goes through a tunnel. The fake proxy
+    // speaks no TLS, so the request itself fails.
+    heads.lock().unwrap().clear();
+    let https = check(
+        &settings,
+        Some("hunter2"),
+        "https://example.test/zen",
+        Duration::from_secs(5),
+    );
+    assert!(https.is_err());
+    let head = heads.lock().unwrap()[0].clone();
+    assert!(head.starts_with("CONNECT example.test:443"), "{head}");
     assert!(head.contains("Basic eXVyaTpodW50ZXIy"), "{head}");
 
     heads.lock().unwrap().clear();

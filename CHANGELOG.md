@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0](https://github.com/To-Recomp/launcher/compare/v0.3.1...v0.4.0) (2026-12-31)
+
+
+### Features
+
+* cancel file and build check for prepare steps ([#117](https://github.com/To-Recomp/launcher/issues/117)) ([1b0c845](https://github.com/To-Recomp/launcher/commit/1b0c8453fd0f7caf633ea0ed890df4a3728f47c6))
+
+## [0.3.1](https://github.com/To-Recomp/launcher/compare/v0.3.0...v0.3.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* programs the launcher starts do not inherit the AppImage bundle's environment ([#112](https://github.com/To-Recomp/launcher/issues/112)) ([71f000b](https://github.com/To-Recomp/launcher/commit/71f000bd36f3a5a32f83474d985efeef53c884f4))
+
 ## [0.3.0](https://github.com/To-Recomp/launcher/compare/v0.2.0...v0.3.0) (2026-12-03)
 
 

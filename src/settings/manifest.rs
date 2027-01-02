@@ -85,6 +85,14 @@ pub struct Prepare {
     /// The step can run again from what it kept, without the player's copy.
     #[serde(default)]
     pub keeps_copy: bool,
+    /// Arguments added to the step (and to its check) so that it can be told to stop, with
+    /// `{cancel_file}` naming the file whose appearance says so. A launcher extension.
+    #[serde(default)]
+    pub cancel_args: Vec<String>,
+    /// Arguments that make `program` only check what was built: exit 0 up to date, 10 to be made
+    /// again. A launcher extension.
+    #[serde(default)]
+    pub check_args: Vec<String>,
 }
 
 impl Input {
@@ -258,6 +266,12 @@ impl Manifest {
         }
         if let Some(prepare) = &self.prepare {
             validate_command("prepare", &prepare.program, &prepare.env)?;
+            let names_file = |a: &String| a.contains("{cancel_file}");
+            if !prepare.cancel_args.is_empty() && !prepare.cancel_args.iter().any(names_file) {
+                return Err(invalid(
+                    "`prepare.cancel_args` needs `{cancel_file}`".to_string(),
+                ));
+            }
         }
 
         let mut config_ids = HashSet::new();

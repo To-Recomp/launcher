@@ -124,6 +124,8 @@ pub struct Store {
     /// The newest release of each installed game's repository, by game id, once checked.
     latest: HashMap<String, String>,
     checking: HashSet<String>,
+    /// The instances whose build is being checked, by preparation job key.
+    checking_builds: HashSet<String>,
     /// The install and preparation jobs running. Events travel separately from the job's result,
     /// so one sent just before a job ended (a cancel) can arrive after it: without this it would
     /// bring a finished job back.
@@ -172,6 +174,30 @@ impl Store {
 
     pub fn is_running(&self, job: &str) -> bool {
         self.progress.contains_key(job)
+    }
+
+    /// The prepared instances to ask their release's check command about, as (game id, console,
+    /// state shown now); the caller then reports each with [`Store::build_checked`]. The backend
+    /// keeps the answers, so asking again costs nothing.
+    pub fn start_build_checks(&mut self) -> Vec<(String, String, InstanceState)> {
+        let mut due = Vec::new();
+        for installation in self.installations.iter().filter(|i| i.checks_build) {
+            for instance in &installation.instances {
+                let job = prepare_job(&installation.game_id, &instance.platform);
+                if instance.state != InstanceState::NotPrepared
+                    && !self.running.contains(&job)
+                    && self.checking_builds.insert(job)
+                {
+                    let game = installation.game_id.clone();
+                    due.push((game, instance.platform.clone(), instance.state));
+                }
+            }
+        }
+        due
+    }
+
+    pub fn build_checked(&mut self, game_id: &str, platform: &str) {
+        self.checking_builds.remove(&prepare_job(game_id, platform));
     }
 
     /// Whether to ask GitHub for the newest release of an installed game now; the caller then
@@ -394,6 +420,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::InstanceView;
 
     fn stage(job: &str, id: &str, event: StageEvent) -> ProgressEvent {
         ProgressEvent {
@@ -416,8 +443,40 @@ mod tests {
             prepare_label: None,
             can_prepare: true,
             keeps_copy: false,
+            checks_build: false,
             instances: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_prepared_builds_of_a_release_with_a_check_are_asked_about_once_at_a_time() {
+        let instance = |platform: &str, state| InstanceView {
+            id: instance_id(platform),
+            platform: platform.into(),
+            state,
+            inputs: Default::default(),
+        };
+        let mut checked = installation("v1");
+        checked.checks_build = true;
+        checked.instances = vec![
+            instance("GameCube", InstanceState::Ready),
+            instance("PS1", InstanceState::NotPrepared),
+            instance("PSP", InstanceState::NeedsRebuild),
+        ];
+        let mut store = Store {
+            installations: vec![checked],
+            ..Store::default()
+        };
+        store.begin(&prepare_job("tos", "PSP"), "Building".into());
+        let gamecube = (
+            "tos".to_string(),
+            "GameCube".to_string(),
+            InstanceState::Ready,
+        );
+        assert_eq!(store.start_build_checks(), vec![gamecube.clone()]);
+        assert!(store.start_build_checks().is_empty());
+        store.build_checked("tos", "GameCube");
+        assert_eq!(store.start_build_checks(), vec![gamecube]);
     }
 
     #[test]

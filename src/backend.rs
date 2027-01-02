@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::library::{
-    self, Env, InstallationView, InstanceView, Jobs, LibraryRoot, ProgressEvent, ReleaseNote,
-    RepositoryLicense,
+    self, Checks, Env, InstallationView, InstanceView, Jobs, LibraryRoot, ProgressEvent,
+    ReleaseNote, RepositoryLicense,
 };
 use crate::paths::AppDirs;
 use crate::settings::Location;
@@ -14,6 +14,7 @@ pub struct Backend {
     pub dirs: AppDirs,
     pub root: LibraryRoot,
     pub jobs: Jobs,
+    checks: Checks,
 }
 
 impl Backend {
@@ -23,11 +24,14 @@ impl Backend {
             dirs,
             root,
             jobs: Jobs::default(),
+            checks: Checks::default(),
         }
     }
 
     fn env(&self) -> Result<Env, String> {
-        Env::of(&self.dirs, &self.root)
+        let mut env = Env::of(&self.dirs, &self.root)?;
+        env.checks = self.checks.clone();
+        Ok(env)
     }
 
     pub fn snapshot(&self) -> Result<Vec<InstallationView>, String> {
@@ -104,6 +108,12 @@ impl Backend {
             &guard.cancel,
             &mut |p| emit(ProgressEvent::of(&key, p)),
         )
+    }
+
+    /// Runs the release's check command on a prepared instance (at most once per release) and
+    /// returns how it then stands.
+    pub fn check_instance(&self, game_id: &str, platform: &str) -> Result<InstanceView, String> {
+        library::check_instance(&self.env()?, game_id, platform)
     }
 
     /// Starts the game; `on_exit` hears its exit code.

@@ -401,6 +401,10 @@ fn a_release_without_a_manifest_or_with_a_broken_one_reports_why() {
         ),
         (r#"{"config":[{"format":"ini","file":"x.ini"}]}"#, "ini"),
         (
+            r#"{"prepare":{"program":["p"],"cancel_args":["--cancel-file"]}}"#,
+            "{cancel_file}",
+        ),
+        (
             r#"{"settings":[{"id":"a","label":"A","in":"args","slider":{"min":2,"max":1,"step":1},"args":["{value}"]}]}"#,
             "min < max",
         ),

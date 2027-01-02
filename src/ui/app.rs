@@ -486,11 +486,30 @@ impl Launcher {
         self.work(
             cx,
             |backend| backend.snapshot(),
-            |this, snapshot, _| {
+            |this, snapshot, cx| {
                 this.store.installations = snapshot.unwrap_or_default();
                 this.location_key = None;
+                this.check_builds(cx);
             },
         );
+    }
+
+    /// A release with a check command says which of its builds have to be made again.
+    fn check_builds(&mut self, cx: &mut Context<Self>) {
+        for (game_id, platform, state) in self.store.start_build_checks() {
+            let (game, console) = (game_id.clone(), platform.clone());
+            self.work(
+                cx,
+                move |backend| backend.check_instance(&game, &console),
+                move |this, checked, cx| {
+                    this.store.build_checked(&game_id, &platform);
+                    // On an error the state stays what the releases say.
+                    if checked.is_ok_and(|instance| instance.state != state) {
+                        this.refresh_library(cx);
+                    }
+                },
+            );
+        }
     }
 
     fn load_location(&mut self, game: &Game, platform: Option<&Platform>, cx: &mut Context<Self>) {
